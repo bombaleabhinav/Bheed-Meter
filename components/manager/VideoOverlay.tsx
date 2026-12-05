@@ -11,19 +11,32 @@ interface Props {
   seek?: { ms: number; nonce: number } | null;
   onFrame?: (index: number) => void;
   label?: string;
+  /**
+   * Live looping-video cascade: the video is kept at (server clock mod duration) so it shows what the
+   * server sampled; no controls / seeking; only person boxes are drawn (zones are fitted per scene).
+   */
+  live?: { clockOffsetMs: number; durationMs: number; caption?: string } | null;
 }
+
+/** Re-seek a live video only when it drifts this far from the server clock (seeks stall playback). */
+const LIVE_MAX_DRIFT_S = 0.35;
 
 /**
  * <video> + <canvas> overlay. On every animation frame we pick the analysis frame
  * whose t_ms is nearest to video.currentTime and redraw boxes, seat zones, door tags
  * and anomalies. All coordinates are normalized 0–1 and scaled to the rendered size.
  */
-export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props) {
+export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label, live }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [aspect, setAspect] = useState(16 / 9);
   const [videoError, setVideoError] = useState(false);
+  // A still frame the analysis was computed from (e.g. a sample CCTV image), shown under the overlay.
+  const imageUrl = !videoUrl && analysis?.media?.kind === "image" ? analysis.media.url : null;
+  const [imageFailed, setImageFailed] = useState(false);
+  const showImageRef = useRef(false);
+  showImageRef.current = !!imageUrl && !imageFailed;
 
   const analysisRef = useRef(analysis);
   const onFrameRef = useRef(onFrame);
@@ -31,14 +44,18 @@ export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props
   const labelRef = useRef(label);
   const clockStart = useRef(0);
   const lastIdx = useRef(-1);
+  const liveRef = useRef(live);
+  const lastLiveSeek = useRef(0);
   analysisRef.current = analysis;
   onFrameRef.current = onFrame;
-  videoUrlRef.current = videoUrl;
+  // A live clip the browser can't play falls back to the simulated interior (e.g. the static demo).
+  videoUrlRef.current = live && videoError ? null : videoUrl;
   labelRef.current = label;
+  liveRef.current = live;
 
   useEffect(() => {
-    if (!videoUrl && analysis) setAspect(analysis.video.width / analysis.video.height || 16 / 9);
-  }, [analysis, videoUrl]);
+    if ((!videoUrl || (live && videoError)) && analysis) setAspect(analysis.video.width / analysis.video.height || 16 / 9);
+  }, [analysis, videoUrl, live, videoError]);
 
   // Keep the canvas backing store matched to the rendered size (and DPR).
   useEffect(() => {
@@ -73,11 +90,25 @@ export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props
 
       const a = analysisRef.current;
       const hasVideo = !!videoUrlRef.current;
+      const lv = liveRef.current;
+      const v = videoRef.current;
+      if (lv && hasVideo && v && v.readyState >= 1 && lv.durationMs > 0) {
+        const dur = lv.durationMs / 1000;
+        const target = (((Date.now() + lv.clockOffsetMs) % lv.durationMs) + lv.durationMs) % lv.durationMs / 1000;
+        let drift = v.currentTime - target;
+        if (drift > dur / 2) drift -= dur;
+        else if (drift < -dur / 2) drift += dur;
+        if (Math.abs(drift) > LIVE_MAX_DRIFT_S && now - lastLiveSeek.current > 1000) {
+          lastLiveSeek.current = now;
+          v.currentTime = target;
+        }
+        if (v.paused) void v.play().catch(() => undefined);
+      }
       if (!a || a.frames.length === 0) {
         if (!hasVideo) drawEmpty(ctx, W, H, px);
+        else if (lv) drawLiveChrome(ctx, W, H, px, now, `${labelRef.current ?? "camera"} · warming up the cascade…`);
         return;
       }
-      const v = videoRef.current;
       const t = hasVideo ? (v ? v.currentTime * 1000 : 0) : (now - clockStart.current) % timelineDuration(a);
       const i = nearestFrameIndex(a.frames, t);
       if (i !== lastIdx.current) {
@@ -85,8 +116,10 @@ export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props
         onFrameRef.current?.(i);
       }
       const frame = a.frames[i];
-      if (!hasVideo) drawScene(ctx, W, H, px, a, frame, now, labelRef.current);
-      drawOverlay(ctx, W, H, px, a, i, now);
+      if (showImageRef.current) drawStillChrome(ctx, W, H, px, now, labelRef.current ?? a.camera_id);
+      else if (!hasVideo) drawScene(ctx, W, H, px, a, frame, now, labelRef.current);
+      drawOverlay(ctx, W, H, px, a, i, now, !lv);
+      if (lv && hasVideo) drawLiveChrome(ctx, W, H, px, now, `${labelRef.current ?? a.camera_id}${lv.caption ? ` · ${lv.caption}` : ""}`);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
@@ -95,7 +128,7 @@ export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props
   // Seek requests (alert click → jump to t_ms).
   const seekNonce = seek?.nonce;
   useEffect(() => {
-    if (!seek) return;
+    if (!seek || liveRef.current) return;
     const v = videoRef.current;
     if (videoUrlRef.current && v) {
       const apply = () => {
@@ -111,7 +144,12 @@ export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props
   }, [seekNonce]);
 
   return (
-    <div ref={wrapRef} className="relative w-full overflow-hidden rounded-2xl bg-[#0b0a10] ring-1 ring-black/10" style={{ aspectRatio: aspect }}>
+    <div
+      ref={wrapRef}
+      className="relative mx-auto overflow-hidden rounded-2xl bg-[#0b0a10] ring-1 ring-black/10"
+      // Portrait stills (ceiling cameras) would otherwise grow taller than the screen.
+      style={{ aspectRatio: aspect, width: `min(100%, calc(68vh * ${aspect.toFixed(4)}))` }}
+    >
       {videoUrl && (
         <video
           ref={videoRef}
@@ -121,7 +159,7 @@ export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props
           muted
           loop
           playsInline
-          controls
+          controls={!live}
           onLoadedMetadata={(e) => {
             const v = e.currentTarget;
             if (v.videoWidth && v.videoHeight) setAspect(v.videoWidth / v.videoHeight);
@@ -130,8 +168,21 @@ export function VideoOverlay({ analysis, videoUrl, seek, onFrame, label }: Props
           onError={() => setVideoError(true)}
         />
       )}
+      {imageUrl && !imageFailed && (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={imageUrl}
+          alt={`CCTV still from ${label ?? "this coach"}`}
+          className="absolute inset-0 h-full w-full object-fill"
+          onLoad={(e) => {
+            const im = e.currentTarget;
+            if (im.naturalWidth && im.naturalHeight) setAspect(im.naturalWidth / im.naturalHeight);
+          }}
+          onError={() => setImageFailed(true)}
+        />
+      )}
       <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden />
-      {videoError && (
+      {videoError && !live && (
         <div className="absolute inset-0 flex items-center justify-center bg-black/70 p-6 text-center text-sm text-zinc-200">
           This browser can’t play the selected clip. Try an MP4 (H.264) or WebM file.
         </div>
@@ -186,7 +237,21 @@ function drawEmpty(ctx: CanvasRenderingContext2D, W: number, H: number, px: numb
   ctx.textAlign = "start";
 }
 
-/** Simulated coach interior so the dashboard looks alive before any clip is uploaded. */
+/** CCTV chrome over a real still: REC tag + faint scanlines. */
+function drawStillChrome(ctx: CanvasRenderingContext2D, W: number, H: number, px: number, now: number, label: string) {
+  const blink = Math.floor(now / 600) % 2 === 0;
+  tag(ctx, `${blink ? "●" : "○"} REC  ${label} · CCTV still`, 8 * px, 8 * px, px, W, H, "rgba(0,0,0,0.6)", "#fca5a5", 11);
+  ctx.fillStyle = "rgba(255,255,255,0.03)";
+  for (let y = 0; y < H; y += 3 * px) ctx.fillRect(0, y, W, px);
+}
+
+/** Live CCTV chrome: pulsing LIVE tag (no scanlines, the video is real). */
+function drawLiveChrome(ctx: CanvasRenderingContext2D, W: number, H: number, px: number, now: number, label: string) {
+  const blink = Math.floor(now / 600) % 2 === 0;
+  tag(ctx, `${blink ? "●" : "○"} LIVE  ${label}`, 8 * px, 8 * px, px, W, H, "rgba(0,0,0,0.6)", "#fca5a5", 11);
+}
+
+/** Simulated coach interior, used when there is no clip or still to show. */
 function drawScene(
   ctx: CanvasRenderingContext2D,
   W: number,
@@ -284,12 +349,12 @@ function drawScene(
   for (let y = 0; y < H; y += 3 * px) ctx.fillRect(0, y, W, px);
 }
 
-function drawOverlay(ctx: CanvasRenderingContext2D, W: number, H: number, px: number, a: AnalysisResult, i: number, now: number) {
+function drawOverlay(ctx: CanvasRenderingContext2D, W: number, H: number, px: number, a: AnalysisResult, i: number, now: number, layout = true) {
   const frame = a.frames[i];
   const zs = new Map(zoneStatusAt(a.frames, i).map((z) => [z.zone_id, z]));
 
   // Seat zones — translucent fill by status.
-  for (const z of a.seat_zones) {
+  for (const z of layout ? a.seat_zones : []) {
     const s = zs.get(z.zone_id);
     const status = s?.status ?? "partial";
     const [x, y, w, h] = z.bbox;
@@ -316,7 +381,7 @@ function drawOverlay(ctx: CanvasRenderingContext2D, W: number, H: number, px: nu
   }
 
   // Door tags.
-  for (const d of a.doors) {
+  for (const d of layout ? a.doors : []) {
     const [x, y, w] = d.bbox;
     tag(ctx, `D${d.index}`, (x + w / 2) * W - 10 * px, y * H - 18 * px, px, W, H, "#7e5fb5", "#fff", 11);
   }

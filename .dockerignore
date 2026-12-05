@@ -10,3 +10,7 @@ coverage
 Dockerfile
 .dockerignore
 README.md
+backend
+videos
+supabase/.temp
+artifact/dist

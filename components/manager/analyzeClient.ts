@@ -145,6 +145,20 @@ export async function runAnalysis(opts: {
   return { analysis: data, source: sourceOf(res), note };
 }
 
+/**
+ * Push the counts of ONE frame (the one on screen while a clip plays), so the train snapshot and the
+ * riders' ticket pages follow the video in near real time. Only that frame's JSON is sent.
+ */
+export async function ingestFrame(analysis: AnalysisResult, index: number): Promise<void> {
+  const frame = analysis.frames[Math.max(0, Math.min(index, analysis.frames.length - 1))];
+  if (!frame) return;
+  try {
+    await postJson("/api/ingest", { analysis: { ...analysis, frames: [frame] } }, z.unknown());
+  } catch (e) {
+    console.warn("[ingest] live frame failed:", e);
+  }
+}
+
 /** Push the JSON summary (never video) so the snapshot and rider pages reflect this coach. */
 export async function ingest(analysis: AnalysisResult): Promise<void> {
   try {

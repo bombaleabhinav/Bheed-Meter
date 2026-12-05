@@ -104,12 +104,49 @@ The inference server (YOLO + seat zones) needs to expose:
 |---|---|---|---|
 | `POST /upload` | **browser** (direct, multipart) | `file`, `camera_id`, `train_id`, `coach_no`, optional `seat_zones` / `doors` (JSON strings) | an `AnalysisResult`, **or** `{ "video_url": "…" }` |
 | `POST /analyze` | `/api/analyze` (server) | `{ camera_id, train_id, coach_no, video_url?, seat_zones?, doors?, duration_ms?, width?, height? }` | `AnalysisResult` |
+| `GET /live` | `/api/live` + train snapshot (server) | — | `LiveState`: the live looping-video cascade (see below) |
 
 Video files never pass through Next.js or Vercel functions (body-size limits, and the no-storage rule). Because the browser uploads straight to the server, enable **CORS** for your app's origin there.
 
 After an analysis, the dashboard posts the JSON to `/api/ingest`. That makes the train snapshot and rider pages use the real counts for that coach for the next 10 minutes; after that, the simulator takes over again. The same endpoint is what an on-prem RTSP connector would call.
 
 Every inference response is validated with zod. On any error or schema mismatch the app falls back to the mock and reports the reason in the `x-bm-fallback-reason` header.
+
+### Bundled inference server (`backend/`)
+
+`backend/server.py` (FastAPI) implements both endpoints on top of the CV cascade in `backend/cascade_pipeline.py`:
+
+1. **YOLO11-Pose on the edge** detects people and classifies sitting / standing from keypoints (bent knees, raised arm on a grab handle).
+2. Only **low-confidence or ambiguous** boxes are merged into crops, **face-blurred**, stitched into one grid and sent to **Gemini in a single call**, which returns sitting / standing counts per crop plus English and Marathi boarding advice.
+3. The counts are mapped onto seat zones and doors and returned as an `AnalysisResult`, with an extra `summary` (Gemini's advice and the cascade stats) and `media` (the still it was computed from).
+
+`POST /analyze` without a `video_url` analyses the coach's **sample CCTV still** (`backend/images/img{1,2,3}.jpeg`, also served by the app as `/coaches/coach-{n}.jpg`). The results are cached and warmed at startup. `POST /upload` accepts an image or a video; video is sampled at 1 fps (at most 20 frames) and Gemini runs once per clip, on the middle frame. Uploads are decoded from a temp file that is deleted immediately.
+
+```bash
+cd backend
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu && pip install -r requirements.txt
+GEMINI_API_KEY=… GOOGLE_GENAI_USE_VERTEXAI=true uvicorn server:app --port 8000
+python cascade_pipeline.py --input images        # original batch CLI: annotated images + coach_occupancy.json
+python export_samples.py                          # refresh lib/mock/sample-analyses.json + live-analyses.json + public/coaches/*
+python export_samples.py --live-only              # only the live-loop replay (keeps the Gemini-computed stills)
+```
+
+`GOOGLE_GENAI_USE_VERTEXAI=true` uses Vertex AI Express Mode; otherwise the key is used with the Gemini Developer API. The cascade tries `CASCADE_GEMINI_MODEL` (default `gemini-3-flash-preview`) and falls back through newer/lighter models if one is unavailable.
+
+In mock mode (no `INFERENCE_URL`), the dashboard's demo feeds use `lib/mock/sample-analyses.json`, which is real cascade output for the three stills.
+
+### Live CCTV loop (`GET /live`)
+
+`backend/demo_videos/` holds one looping CCTV clip per coach (10 s each: two stills, 5 s apart). `server.py` runs the cascade from `backend/live_video_cascade.py` on them in a background thread:
+
+- Ticks are aligned to the wall clock: every `LIVE_INTERVAL_S` (2.5 s) it analyses the frame at `now mod duration` of each video, mid-slot (1.25 s, 3.75 s, …) so a tick never lands on a scene cut. Repeated scenes come from a thumbnail cache (Gemini only runs on new scenes; an edge-only result is retried after 60 s).
+- `GET /live` returns, per coach, the cascade's own record (`live_video_cascade.py` format) and an `AnalysisResult` whose `frames` hold the latest result for each sampled position in the loop, plus `server_time_ms`, `cycle` and `updated_at`. The loop starts on the first request and pauses after `LIVE_IDLE_S` (60 s) without one. `LIVE_ENABLED=false` turns it off.
+- The app proxies it as `/api/live` (manager only) and attaches it to coaches 1–3 of **the train the demo rider (`DEMO-TICKET-001`) is waiting for**: the train snapshot, 3D train, rider page and Gemini insights all follow it server-side, even with no dashboard open. A reading from a manager's own clip or camera still wins for its coach.
+- The dashboard plays `public/live/coach-{n}.mp4` (H.264 copies of the clips), kept at `server clock mod duration`, draws the latest boxes for the scene on screen, and shows the tick, update time, cache hits and best coach as the JSON updates.
+- **Riders follow selection** (dashboard toggle, on by default): the coach the manager selects becomes the one riders of that train are told to board (`recommend(coaches, { coachNo })`, best door inside it, "control room" reason). The dashboard re-sends it every minute via `/api/focus`; the server forgets it after 5 minutes, or when the toggle is turned off.
+- Without an inference server, `lib/mock/live.ts` replays `lib/mock/live-analyses.json` (one loop of real cascade output) on the same clock, so the demo behaves the same. Regenerate it with `python export_samples.py --live-only`.
+
+The original standalone script still works: `python live_video_cascade.py [--show]` writes `output_live/coach_occupancy.json` every tick.
 
 ---
 
@@ -119,6 +156,8 @@ Every inference response is validated with zod. On any error or schema mismatch 
 |---|---|---|---|
 | `/api/analyze` | POST | manager | `AnalysisResult` (proxy or mock) |
 | `/api/ingest` | POST | manager | Store the latest per-coach JSON from an analysis |
+| `/api/focus` | POST | manager | `{ train_id, coach_no \| null }`: the dashboard's selected coach; riders of that train are told to board it (expires after 5 min without a refresh) |
+| `/api/live` | GET | manager | `LiveState` + `train_id`: live looping-video cascade (proxy or wall-clock replay), updates every 2.5 s |
 | `/api/cameras` | GET / POST | manager | List / register cameras (upload or RTSP) |
 | `/api/trains/[trainId]` | GET | — | `TrainSnapshot` |
 | `/api/insights/[trainId]` | GET | manager | `Insights` (Gemini structured output, zod-validated, mock fallback) |
@@ -221,6 +260,17 @@ Door `status` in `RiderView` is one of `recommended | standing | crowded` (`lib/
 `npm run build:artifact` bundles the same React components into `artifact/dist` (`index.html`, `app.js`, `app.css`): a static page with three views, `#home` (website), `#rider` (rider) and `#admin` (control room), and a floating switcher between them. There is no server: `artifact/mockApi.ts` answers `/api/*` in the browser with the same mock and recommendation logic (`lib/mock`, `lib/recommend`). Tickets, cameras and uploaded-clip results last for the browser session. Sign-in is skipped in this build.
 
 ## Deploy
+
+### Single VM (Docker Compose)
+
+`docker-compose.yml` runs three containers: the app, the inference API (`backend/`) and Caddy, which serves HTTPS with automatic Let's Encrypt certificates.
+
+```bash
+cp .env.example .env    # DOMAIN, NEXT_PUBLIC_APP_URL=https://<domain>, MANAGER_PASSCODE, GEMINI_API_KEY, VERTEX_API_KEY …
+docker compose up -d --build
+```
+
+Caddy routes `/infer/*` to the inference API, for direct browser uploads, and everything else to the app. Before forwarding an `/infer` request, it checks the caller's cookies against `/api/verify`, so only signed-in managers can use the inference API. Inside the compose network the app reaches the API at `http://inference:8000`. The VM needs ports 80 and 443 open, and about 3 GB of disk for the images.
 
 ### Vercel
 

@@ -117,8 +117,60 @@ export const AnalysisResult = z.object({
   seat_zones: z.array(SeatZone),
   doors: z.array(Door),
   frames: z.array(Frame),
+  /** What the frames were computed from, when the dashboard can show it (e.g. a sample CCTV still). */
+  media: z.object({ kind: z.enum(["image", "video"]), url: z.string().nullable() }).optional(),
+  /** Cascade summary from the inference server (YOLO11-Pose on the edge + Gemini on uncertain crops). */
+  summary: z
+    .object({
+      pipeline: z.string(),
+      gemini_used: z.boolean(),
+      gemini_model: z.string().nullable(),
+      recommendation_en: z.string(),
+      recommendation_mr: z.string(),
+      edge_resolved_people: z.number().int().nonnegative(),
+      escalated_crops: z.number().int().nonnegative(),
+    })
+    .optional(),
 });
 export type AnalysisResult = z.infer<typeof AnalysisResult>;
+
+/* ------------------------------------------------------------------ */
+/* Live cascade (GET {INFERENCE_URL}/live → GET /api/live)              */
+/* ------------------------------------------------------------------ */
+
+/** One coach of the live looping-video cascade. `analysis.frames` holds the latest result per sampled
+ *  position in the loop, so a player at video time t shows the nearest frame. */
+export const LiveCoach = z.object({
+  coach_no: z.number().int().min(1),
+  coach_id: z.string(),
+  source_video: z.string(),
+  video: z.object({ url: z.string(), duration_ms: z.number().positive(), width: z.number().int().positive(), height: z.number().int().positive() }),
+  latest: z.object({ t_ms: z.number().nonnegative(), sampled_at_ms: z.number(), cache_hit: z.boolean() }).nullable(),
+  /** The cascade's own per-coach record (live_video_cascade.py format), passed through. */
+  record: z.record(z.unknown()).nullable(),
+  analysis: AnalysisResult.nullable(),
+});
+export type LiveCoach = z.infer<typeof LiveCoach>;
+
+export const LiveState = z.object({
+  pipeline: z.string(),
+  status: z.enum(["running", "warming", "idle", "error"]),
+  error: z.string().nullable().optional(),
+  cycle: z.number().int().nonnegative(),
+  sample_interval_ms: z.number().positive(),
+  /** Server clock when the response was built: the player keeps video time = clock mod duration. */
+  server_time_ms: z.number(),
+  updated_at: z.string().nullable(),
+  pose_model: z.string(),
+  gemini_model: z.string().nullable(),
+  best_coach_no: z.number().int().nullable(),
+  coaches: z.array(LiveCoach),
+});
+export type LiveState = z.infer<typeof LiveState>;
+
+/** /api/live response: the live state plus the train it is attached to. */
+export const LiveFeed = LiveState.extend({ train_id: z.string() });
+export type LiveFeed = z.infer<typeof LiveFeed>;
 
 export const AnalyzeRequest = z.object({
   camera_id: z.string().min(1),

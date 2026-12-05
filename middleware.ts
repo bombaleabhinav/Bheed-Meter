@@ -61,5 +61,5 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/manager/:path*", "/api/analyze", "/api/chat", "/api/insights/:path*", "/api/cameras", "/api/ingest"],
+  matcher: ["/manager/:path*", "/api/analyze", "/api/chat", "/api/insights/:path*", "/api/cameras", "/api/ingest", "/api/live", "/api/focus", "/api/verify"],
 };

@@ -1,7 +1,14 @@
 export const AUTH_COOKIE = "bm_manager";
 
+export const DEMO_PASSCODE = "metro123";
+
 export function managerPasscode(): string {
-  return process.env.MANAGER_PASSCODE?.trim() || "metro123";
+  return process.env.MANAGER_PASSCODE?.trim() || DEMO_PASSCODE;
+}
+
+/** The public demo passcode may be shown in the UI only while it is actually the one in use. */
+export function shownDemoPasscode(): string | null {
+  return managerPasscode() === DEMO_PASSCODE ? DEMO_PASSCODE : null;
 }
 
 /** Cookie value = SHA-256 of the passcode (works on Edge + Node). */

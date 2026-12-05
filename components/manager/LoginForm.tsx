@@ -11,9 +11,11 @@ interface Props {
   next: string;
   supabase: { url: string; anonKey: string } | null;
   initialError: string | null;
+  /** Shown as a hint only when the server still uses the public demo passcode. */
+  demoPasscode?: string | null;
 }
 
-export function LoginForm({ next, supabase, initialError }: Props) {
+export function LoginForm({ next, supabase, initialError, demoPasscode = null }: Props) {
   const [passcode, setPasscode] = useState("");
   const [error, setError] = useState<string | null>(initialError);
   const [busy, setBusy] = useState<"passcode" | "google" | null>(null);
@@ -108,9 +110,11 @@ export function LoginForm({ next, supabase, initialError }: Props) {
             <Button type="submit" size="lg" className="w-full" disabled={busy !== null || !passcode}>
               {busy === "passcode" ? <Loader2 className="animate-spin" /> : <Lock />} Sign in with passcode
             </Button>
-            <p className="text-center text-xs text-muted-foreground">
-              Demo passcode: <code className="rounded-md bg-muted px-1.5 py-0.5">metro123</code>
-            </p>
+            {demoPasscode && (
+              <p className="text-center text-xs text-muted-foreground">
+                Demo passcode: <code className="rounded-md bg-muted px-1.5 py-0.5">{demoPasscode}</code>
+              </p>
+            )}
           </form>
         )}
       </div>

@@ -1,0 +1,27 @@
+# Caddy gets and renews a Let's Encrypt certificate for each $DOMAIN address automatically
+# (ports 80 and 443 must be reachable from the internet, and DNS must point at this VM).
+# DOMAIN may list several addresses, comma-separated.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Inference API for direct browser uploads. Only signed-in managers get through:
+	# Caddy asks the app (/api/verify, gated by middleware.ts) with the caller's cookies first.
+	handle_path /infer/* {
+		forward_auth app:8080 {
+			uri /api/verify
+		}
+		request_body {
+			max_size 200MB
+		}
+		reverse_proxy inference:8000 {
+			transport http {
+				read_timeout 10m
+				write_timeout 10m
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy app:8080
+	}
+}

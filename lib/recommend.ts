@@ -9,6 +9,8 @@ export interface RecommendationCore {
   door_index: number;
   free_seats_near: number;
   reason: LocalizedText;
+  /** true when the control room chose this coach (and it isn't the automatic best). */
+  pinned?: boolean;
 }
 
 const DEVANAGARI_DIGITS = ["०", "१", "२", "३", "४", "५", "६", "७", "८", "९"];
@@ -32,18 +34,38 @@ export function templateReason(coach_no: number, door_index: number, free: numbe
   };
 }
 
+/** Reason when the control room sends riders to a coach that isn't the automatic best. */
+export function pinnedReason(coach_no: number, door_index: number, free: number): LocalizedText {
+  if (free <= 0) {
+    return {
+      en: `The control room is directing riders to Coach ${coach_no}; Door ${door_index} has the most room to stand.`,
+      mr: `नियंत्रण कक्ष प्रवाशांना डबा ${marathiDigits(coach_no)} कडे पाठवत आहे; दरवाजा ${marathiDigits(door_index)} जवळ उभे राहण्यास जागा आहे.`,
+      hi: `कंट्रोल रूम यात्रियों को डिब्बा ${coach_no} की ओर भेज रहा है; दरवाज़ा ${door_index} के पास खड़े होने की जगह है।`,
+    };
+  }
+  return {
+    en: `The control room is directing riders to Coach ${coach_no}; Door ${door_index} has ${free} free seats nearby.`,
+    mr: `नियंत्रण कक्ष प्रवाशांना डबा ${marathiDigits(coach_no)} कडे पाठवत आहे; दरवाजा ${marathiDigits(door_index)} जवळ ${marathiDigits(free)} जागा रिकाम्या आहेत.`,
+    hi: `कंट्रोल रूम यात्रियों को डिब्बा ${coach_no} की ओर भेज रहा है; दरवाज़ा ${door_index} के पास ${free} सीटें खाली हैं।`,
+  };
+}
+
 /**
  * Pick the best coach + door for boarding.
  * 1. Coach with the most free seats; tie-break on lowest load_pct.
+ *    `coachNo` (the control room's pick) overrides this step when that coach exists.
  * 2. Within it, door with most free_seats_near; tie-break on lowest standing_near.
  */
-export function recommend(coaches: SnapshotCoach[]): RecommendationCore | null {
+export function recommend(coaches: SnapshotCoach[], opts: { coachNo?: number | null } = {}): RecommendationCore | null {
   const withDoors = coaches.filter((c) => c.doors.length > 0);
   if (withDoors.length === 0) return null;
 
-  const coach = [...withDoors].sort(
+  const best = [...withDoors].sort(
     (a, b) => b.seats_free - a.seats_free || a.load_pct - b.load_pct || a.coach_no - b.coach_no,
   )[0];
+  const chosen = opts.coachNo != null ? withDoors.find((c) => c.coach_no === opts.coachNo) : undefined;
+  const coach = chosen ?? best;
+  const pinned = coach.coach_no !== best.coach_no;
 
   const door = [...coach.doors].sort(
     (a, b) => b.free_seats_near - a.free_seats_near || a.standing_near - b.standing_near || a.index - b.index,
@@ -54,7 +76,8 @@ export function recommend(coaches: SnapshotCoach[]): RecommendationCore | null {
     door_id: door.door_id,
     door_index: door.index,
     free_seats_near: door.free_seats_near,
-    reason: templateReason(coach.coach_no, door.index, door.free_seats_near),
+    reason: (pinned ? pinnedReason : templateReason)(coach.coach_no, door.index, door.free_seats_near),
+    ...(pinned ? { pinned: true } : {}),
   };
 }
 

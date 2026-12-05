@@ -1,6 +1,10 @@
 import Link from "next/link";
 import { ArrowRight, BrainCircuit, Camera, DoorOpen, Languages, ShieldCheck, Sparkles } from "lucide-react";
 import { LandingTrain } from "@/components/landing/LandingTrain";
+import { shownDemoPasscode } from "@/lib/auth";
+
+// Rendered per request so the passcode hint follows the runtime MANAGER_PASSCODE.
+export const dynamic = "force-dynamic";
 
 const NAV = [
   { href: "/track/DEMO-TICKET-001", label: "Rider" },
@@ -23,6 +27,7 @@ const FEATURES = [
 ];
 
 export default function Landing() {
+  const demoPasscode = shownDemoPasscode();
   return (
     <div className="min-h-screen overflow-x-hidden bg-background text-foreground">
       <header className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-5">
@@ -64,9 +69,11 @@ export default function Landing() {
             >
               Find my door <ArrowRight className="h-4 w-4" />
             </Link>
-            <p className="text-xs text-zinc-400">
-              Control-room demo passcode <code className="rounded-md bg-white px-1.5 py-0.5 text-zinc-600 shadow-soft">metro123</code>
-            </p>
+            {demoPasscode && (
+              <p className="text-xs text-zinc-400">
+                Control-room demo passcode <code className="rounded-md bg-white px-1.5 py-0.5 text-zinc-600 shadow-soft">{demoPasscode}</code>
+              </p>
+            )}
           </div>
         </section>
 
@@ -79,7 +86,19 @@ export default function Landing() {
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-brand-600">How it works</p>
             <h2 className="mt-3 text-3xl font-semibold tracking-tight text-zinc-950 md:text-[44px] md:leading-tight">From camera to coach door</h2>
           </div>
-          <ol className="mt-10 grid gap-4 md:grid-cols-3">
+          <figure className="mx-auto mt-10 max-w-5xl overflow-hidden rounded-3xl border border-black/[0.06] bg-zinc-950 shadow-soft">
+            <video
+              className="block aspect-video w-full"
+              src="/media/how-it-works.mp4"
+              poster="/media/how-it-works-poster.jpg"
+              controls
+              playsInline
+              preload="metadata"
+              aria-label="BheedMeter explainer: how cameras, BheedMeter and riders work together (39 seconds)"
+            />
+            <figcaption className="sr-only">39-second explainer of how BheedMeter works, from in-coach cameras to the rider&apos;s door.</figcaption>
+          </figure>
+          <ol className="mt-6 grid gap-4 md:grid-cols-3">
             {STEPS.map((s, i) => (
               <li key={s.title} className="rounded-3xl border border-black/[0.06] bg-white p-6 shadow-soft">
                 <div className="flex items-center justify-between">

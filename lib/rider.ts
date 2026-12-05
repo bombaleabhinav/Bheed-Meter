@@ -6,7 +6,7 @@ import { builtinTicket, type TicketRow } from "@/lib/mock/tickets";
 import { doorStates, recommend } from "@/lib/recommend";
 import { getSnapshot } from "@/lib/train";
 import { riderReason } from "@/lib/gemini";
-import { loadTicket } from "@/lib/store";
+import { getRiderFocus, loadTicket } from "@/lib/store";
 
 /** Trains closer than this are treated as departed → roll over to the following train. */
 const DEPARTED_THRESHOLD_S = 5;
@@ -51,7 +51,8 @@ export async function buildRiderView(ticket: Pick<Ticket, "ticket_id" | "station
     return RiderView.parse({ ...base, next_train: null, following_train: null, recommendation: null, updated_at: istIso(now) });
   }
   const { snapshot } = snap;
-  const rec = recommend(snapshot.coaches);
+  // The control room's selected coach (dashboard, "Riders follow selection") overrides the automatic pick.
+  const rec = recommend(snapshot.coaches, { coachNo: getRiderFocus(snapshot.train_id, now) });
   const reason = rec ? await riderReason(rec, snapshot) : null;
 
   const avgLoad = snapshot.coaches.reduce((a, c) => a + c.load_pct, 0) / Math.max(1, snapshot.coaches.length);

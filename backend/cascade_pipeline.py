@@ -469,8 +469,8 @@ def build_crop_collage(
 
 FALLBACK_GEMINI_MODELS = [
     "gemini-3-flash-preview",
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
@@ -564,11 +564,16 @@ Return `crop_resolutions` as an empty list `[]`, and write a short, practical 1-
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc)
-                if "404" in msg or "NOT_FOUND" in msg:
+                if "404" in msg or "NOT_FOUND" in msg or "not supported" in msg:
                     break  # try next model candidate
-                if attempt == 0 and ("10054" in msg or "Connection" in msg or "RemoteProtocolError" in msg):
+                transient = any(
+                    t in msg for t in ("10054", "Connection", "RemoteProtocolError", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")
+                )
+                if transient and attempt == 0:
                     time.sleep(0.8)
                     continue
+                if transient:
+                    break  # still overloaded: try the next model
                 raise
     assert last_exc is not None
     raise last_exc
@@ -711,7 +716,219 @@ def load_dotenv(env_path: Path = Path(".env")) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Main pipeline entrypoint
+# Gemini client + single-image cascade (shared by the CLI and the HTTP API)
+# ---------------------------------------------------------------------------
+def make_gemini_client(api_key: str | None) -> genai.Client | None:
+    """Gemini Developer API by default; GOOGLE_GENAI_USE_VERTEXAI=true → Vertex AI Express Mode.
+
+    The mode is explicit because an "AQ." key can belong to either service.
+    """
+    if not api_key:
+        return None
+    if os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true", "yes"):
+        return genai.Client(vertexai=True, api_key=api_key)
+    return genai.Client(api_key=api_key)
+
+
+@dataclass
+class ImageResult:
+    """Everything one cascade pass produced for a single image (or video frame)."""
+
+    width: int
+    height: int
+    detections: list[Detection]
+    clusters: list[CropCluster]
+    # crop_id -> (sitting, standing) as finally counted (Gemini, or edge fallback)
+    cluster_counts: dict[int, tuple[int, int]]
+    record: dict
+    gemini_model: str | None
+
+
+def process_image(
+    image: np.ndarray,
+    pose_model: YOLO,
+    *,
+    coach_id: str,
+    gemini_client: genai.Client | None = None,
+    gemini_model: str = "gemini-3-flash-preview",
+    device: str = "cpu",
+    imgsz: int = 1280,
+    low_conf: float = 0.20,
+    high_conf: float = 0.65,
+    max_crops: int = 9,
+    seat_capacity: int = 24,
+    standing_capacity: int = 60,
+    blur_faces: bool = True,
+) -> tuple[ImageResult, np.ndarray | None]:
+    """Run the confidence-gated cascade on one BGR image. Returns (result, uncertain-crop collage)."""
+    img_h, img_w = image.shape[:2]
+    t_edge = time.perf_counter()
+
+    res = pose_model.predict(source=image, imgsz=imgsz, conf=low_conf, device=device, verbose=False)[0]
+
+    detections: list[Detection] = []
+    edge_dets: list[Detection] = []
+    uncertain_dets: list[Detection] = []
+
+    if res.boxes is not None and len(res.boxes) > 0:
+        xyxy_arr = res.boxes.xyxy.cpu().numpy()
+        conf_arr = res.boxes.conf.cpu().numpy()
+        kp_data = (
+            res.keypoints.data.cpu().numpy()
+            if res.keypoints is not None and res.keypoints.data is not None
+            else np.zeros((len(xyxy_arr), 17, 3), dtype=np.float32)
+        )
+        for d_i, (box_f, det_c, kps) in enumerate(zip(xyxy_arr, conf_arr, kp_data), start=1):
+            x1, y1, x2, y2 = (
+                max(0, int(round(box_f[0]))),
+                max(0, int(round(box_f[1]))),
+                min(img_w, int(round(box_f[2]))),
+                min(img_h, int(round(box_f[3]))),
+            )
+            posture, p_conf, p_reason = classify_posture_from_pose((x1, y1, x2, y2), kps, img_w)
+            det = Detection(
+                det_id=d_i,
+                box=(x1, y1, x2, y2),
+                det_conf=round(float(det_c), 3),
+                keypoints=kps,
+                posture=posture,
+                posture_conf=round(float(p_conf), 3),
+                posture_reason=p_reason,
+            )
+            detections.append(det)
+            # Confidence gate: resolve locally ONLY if both detector and posture are confident
+            if det.det_conf >= high_conf and det.posture in ("SITTING", "STANDING") and det.posture_conf >= 0.55:
+                edge_dets.append(det)
+            else:
+                uncertain_dets.append(det)
+
+    clusters, remaining_edge_dets = build_uncertain_clusters(uncertain_dets, edge_dets, img_w, img_h, max_crops=max_crops)
+    edge_sitting = sum(1 for d in remaining_edge_dets if d.posture == "SITTING")
+    edge_standing = sum(1 for d in remaining_edge_dets if d.posture == "STANDING")
+    crop_source_img = blur_faces_on_image(image, detections) if blur_faces else image
+    collage = build_crop_collage(crop_source_img, clusters)
+    edge_ms = round((time.perf_counter() - t_edge) * 1000.0, 1)
+
+    # Stage 2: single batched Gemini call (uncertain crops + advice)
+    gemini_used = False
+    gemini_ms = 0.0
+    resolved_model: str | None = None
+    cluster_counts: dict[int, tuple[int, int]] = {}
+    crop_resolutions_out: list[dict] = []
+    rec_en = ""
+    rec_mr = ""
+
+    if gemini_client is not None:
+        try:
+            g_resp, g_ms, resolved_model = call_gemini_cascade(
+                client=gemini_client,
+                model_name=gemini_model,
+                coach_id=coach_id,
+                edge_sitting=edge_sitting,
+                edge_standing=edge_standing,
+                clusters=clusters,
+                collage_image=collage,
+                seat_capacity=seat_capacity,
+                standing_capacity=standing_capacity,
+            )
+            gemini_used = True
+            gemini_ms = round(g_ms, 1)
+            by_id = {r.crop_id: r for r in g_resp.crop_resolutions}
+            for cl in clusters:
+                r = by_id.get(cl.crop_id)
+                if r is not None:
+                    s_cnt = r.sitting_count if r.is_valid_person else 0
+                    st_cnt = r.standing_count if r.is_valid_person else 0
+                    cluster_counts[cl.crop_id] = (s_cnt, st_cnt)
+                    crop_resolutions_out.append(r.model_dump())
+                else:
+                    cluster_counts[cl.crop_id] = (cl.fallback_sitting, cl.fallback_standing)
+                    crop_resolutions_out.append(
+                        {
+                            "crop_id": cl.crop_id,
+                            "is_valid_person": True,
+                            "sitting_count": cl.fallback_sitting,
+                            "standing_count": cl.fallback_standing,
+                            "reason": "Missing in Gemini response; used edge fallback.",
+                        }
+                    )
+            rec_en = g_resp.recommendation_en
+            rec_mr = g_resp.recommendation_mr
+        except Exception as exc:
+            print(f"  [WARN] Gemini call failed for {coach_id}: {exc}. Falling back to edge heuristic.")
+            cluster_counts = {}
+            crop_resolutions_out = []
+
+    if not gemini_used:
+        for cl in clusters:
+            cluster_counts[cl.crop_id] = (cl.fallback_sitting, cl.fallback_standing)
+            crop_resolutions_out.append(
+                {
+                    "crop_id": cl.crop_id,
+                    "is_valid_person": True,
+                    "sitting_count": cl.fallback_sitting,
+                    "standing_count": cl.fallback_standing,
+                    "reason": "Edge heuristic fallback (Gemini not called).",
+                }
+            )
+
+    gemini_sitting = sum(c[0] for c in cluster_counts.values())
+    gemini_standing = sum(c[1] for c in cluster_counts.values())
+
+    # Stage 3: deterministic capacity math
+    seats_occupied = edge_sitting + gemini_sitting
+    standing_people = edge_standing + gemini_standing
+    total_people = seats_occupied + standing_people
+    seats_unoccupied = max(0, seat_capacity - seats_occupied)
+    available_standing_spots = max(0, standing_capacity - standing_people)
+    occupancy_pct = min(100, round((total_people / max(seat_capacity + standing_capacity, 1)) * 100))
+    status = occupancy_status(occupancy_pct)
+    if not rec_en:
+        rec_en, rec_mr = default_advice(coach_id, seats_unoccupied, available_standing_spots, status)
+
+    record = {
+        "coach_id": coach_id,
+        "seat_capacity": seat_capacity,
+        "standing_capacity": standing_capacity,
+        "total_people": total_people,
+        "seats_occupied": seats_occupied,
+        "seats_unoccupied": seats_unoccupied,
+        "standing_people": standing_people,
+        "available_standing_spots": available_standing_spots,
+        "occupancy_pct": occupancy_pct,
+        "status": status,
+        "can_sit": seats_unoccupied > 0,
+        "cascade_stats": {
+            "edge_high_conf_sitting": edge_sitting,
+            "edge_high_conf_standing": edge_standing,
+            "edge_resolved_people": edge_sitting + edge_standing,
+            "escalated_detections": len(uncertain_dets),
+            "escalated_crops_count": len(clusters),
+            "gemini_resolved_sitting": gemini_sitting,
+            "gemini_resolved_standing": gemini_standing,
+            "gemini_used": gemini_used,
+            "faces_blurred": blur_faces,
+            "edge_ms": edge_ms,
+            "gemini_ms": gemini_ms,
+        },
+        "crop_resolutions": crop_resolutions_out,
+        "recommendation_en": rec_en,
+        "recommendation_mr": rec_mr,
+    }
+    result = ImageResult(
+        width=img_w,
+        height=img_h,
+        detections=detections,
+        clusters=clusters,
+        cluster_counts=cluster_counts,
+        record=record,
+        gemini_model=resolved_model,
+    )
+    return result, collage
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint (batch over a folder of images)
 # ---------------------------------------------------------------------------
 def main() -> None:
     load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -729,75 +946,26 @@ def main() -> None:
         default=None,
         help="Path for final coach JSON (default: <output>/coach_occupancy.json).",
     )
-    parser.add_argument(
-        "--model",
-        type=str,
-        default="yolo11n-pose.pt",
-        help="Ultralytics YOLO11 pose weights (default: yolo11n-pose.pt).",
-    )
-    parser.add_argument(
-        "--imgsz", type=int, default=1280, help="Inference resolution for YOLO11-Pose (default: 1280)."
-    )
-    parser.add_argument(
-        "--low-conf",
-        type=float,
-        default=0.20,
-        help="Minimum YOLO confidence to keep for Gemini escalation (default: 0.20).",
-    )
-    parser.add_argument(
-        "--high-conf",
-        type=float,
-        default=0.65,
-        help="YOLO confidence threshold to resolve purely on-edge without Gemini (default: 0.65).",
-    )
-    parser.add_argument(
-        "--max-crops",
-        type=int,
-        default=9,
-        help="Max uncertain crop clusters batched into one Gemini grid per image (default: 9).",
-    )
-    parser.add_argument(
-        "--seat-capacity",
-        type=int,
-        default=24,
-        help="Reference seat capacity per camera view (default: 24; use 48 for full coach).",
-    )
-    parser.add_argument(
-        "--standing-capacity",
-        type=int,
-        default=60,
-        help="Reference standing capacity per camera view (default: 60; use 200 for full coach).",
-    )
+    parser.add_argument("--model", type=str, default="yolo11n-pose.pt", help="Ultralytics YOLO11 pose weights.")
+    parser.add_argument("--imgsz", type=int, default=1280, help="Inference resolution for YOLO11-Pose (default: 1280).")
+    parser.add_argument("--low-conf", type=float, default=0.20, help="Minimum YOLO confidence kept for Gemini escalation.")
+    parser.add_argument("--high-conf", type=float, default=0.65, help="YOLO confidence to resolve purely on-edge.")
+    parser.add_argument("--max-crops", type=int, default=9, help="Max uncertain crop clusters per Gemini grid.")
+    parser.add_argument("--seat-capacity", type=int, default=24, help="Seat capacity per camera view (48 = full coach).")
+    parser.add_argument("--standing-capacity", type=int, default=60, help="Standing capacity per camera view.")
     parser.add_argument(
         "--gemini-model",
         type=str,
-        default="gemini-3-flash-preview",
-        help="Gemini model for low-confidence crop verification (default: gemini-3-flash-preview).",
+        default=os.environ.get("CASCADE_GEMINI_MODEL", "gemini-3-flash-preview"),
+        help="Gemini model for low-confidence crop verification (falls back through FALLBACK_GEMINI_MODELS).",
     )
-    parser.add_argument(
-        "--vertex-location",
-        type=str,
-        default="global",
-        help="Vertex AI location when using an AQ. Vertex AI key (default: global).",
-    )
-    parser.add_argument(
-        "--skip-gemini",
-        action="store_true",
-        help="Run edge-only without calling Gemini API (still saves uncertain crop grids).",
-    )
-    parser.add_argument(
-        "--no-blur-faces",
-        action="store_true",
-        help="Disable local face blurring on uncertain crops (not recommended for privacy).",
-    )
+    parser.add_argument("--skip-gemini", action="store_true", help="Run edge-only without calling Gemini.")
+    parser.add_argument("--no-blur-faces", action="store_true", help="Disable local face blurring on uncertain crops.")
     args = parser.parse_args()
 
     if not args.input.is_dir():
         raise FileNotFoundError(f"Input directory not found: {args.input.resolve()}")
-
-    image_paths = sorted(
-        p for p in args.input.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
-    )
+    image_paths = sorted(p for p in args.input.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
     if not image_paths:
         print(f"No images found in {args.input.resolve()}.")
         return
@@ -806,37 +974,21 @@ def main() -> None:
     json_path = args.json_output or (args.output / "coach_occupancy.json")
     json_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Setup Gemini client if API key is present and not skipped
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    gemini_client: genai.Client | None = None
+    gemini_client = None if args.skip_gemini else make_gemini_client(api_key)
     active_gemini_model = args.gemini_model
-    if not args.skip_gemini and api_key:
-        use_vertex = (
-            os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
-            or api_key.startswith("AQ.")
-        )
-        if use_vertex:
-            # Vertex AI Express Mode resolves project & endpoint automatically from the AQ. key
-            gemini_client = genai.Client(vertexai=True, api_key=api_key)
-            print(f"Gemini escalation ENABLED via Vertex AI Express Mode (model={active_gemini_model}).")
-        else:
-            gemini_client = genai.Client(api_key=api_key)
-            print(f"Gemini escalation ENABLED via AI Studio ({active_gemini_model}).")
+    if gemini_client is not None:
+        print(f"Gemini escalation ENABLED (model={active_gemini_model}).")
     elif args.skip_gemini:
         print("Gemini escalation SKIPPED (--skip-gemini). Using edge fallback for uncertain crops.")
     else:
-        print(
-            "GEMINI_API_KEY not found in environment. Running in edge-only fallback mode.\n"
-            "Set $env:GEMINI_API_KEY='your_key' to enable live Gemini verification on low-conf crops."
-        )
+        print("GEMINI_API_KEY not found in environment. Running in edge-only fallback mode.")
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     print(f"Loading {args.model} on {device} (imgsz={args.imgsz}, low_conf={args.low_conf}, high_conf={args.high_conf})...")
     pose_model = YOLO(args.model)
 
     coaches_out: list[dict] = []
-    total_capacity = args.seat_capacity + args.standing_capacity
-
     for idx, img_path in enumerate(image_paths, start=1):
         coach_id = f"Coach {idx}"
         image = cv2.imread(str(img_path))
@@ -844,214 +996,59 @@ def main() -> None:
             print(f"Skipping unreadable image: {img_path.name}")
             continue
 
-        img_h, img_w = image.shape[:2]
-        t_edge = time.perf_counter()
-
-        results = pose_model.predict(
-            source=image,
-            imgsz=args.imgsz,
-            conf=args.low_conf,
+        result, collage = process_image(
+            image,
+            pose_model,
+            coach_id=coach_id,
+            gemini_client=gemini_client,
+            gemini_model=active_gemini_model,
             device=device,
-            verbose=False,
+            imgsz=args.imgsz,
+            low_conf=args.low_conf,
+            high_conf=args.high_conf,
+            max_crops=args.max_crops,
+            seat_capacity=args.seat_capacity,
+            standing_capacity=args.standing_capacity,
+            blur_faces=not args.no_blur_faces,
         )
-        res = results[0]
-
-        detections: list[Detection] = []
-        edge_dets: list[Detection] = []
-        uncertain_dets: list[Detection] = []
-
-        if res.boxes is not None and len(res.boxes) > 0:
-            xyxy_arr = res.boxes.xyxy.cpu().numpy()
-            conf_arr = res.boxes.conf.cpu().numpy()
-            kp_data = (
-                res.keypoints.data.cpu().numpy()
-                if res.keypoints is not None and res.keypoints.data is not None
-                else np.zeros((len(xyxy_arr), 17, 3), dtype=np.float32)
-            )
-
-            for d_i, (box_f, det_c, kps) in enumerate(zip(xyxy_arr, conf_arr, kp_data), start=1):
-                x1, y1, x2, y2 = (
-                    max(0, int(round(box_f[0]))),
-                    max(0, int(round(box_f[1]))),
-                    min(img_w, int(round(box_f[2]))),
-                    min(img_h, int(round(box_f[3]))),
-                )
-                posture, p_conf, p_reason = classify_posture_from_pose((x1, y1, x2, y2), kps, img_w)
-                det = Detection(
-                    det_id=d_i,
-                    box=(x1, y1, x2, y2),
-                    det_conf=round(float(det_c), 3),
-                    keypoints=kps,
-                    posture=posture,
-                    posture_conf=round(float(p_conf), 3),
-                    posture_reason=p_reason,
-                )
-                detections.append(det)
-
-                # Confidence Gate: resolve locally ONLY if BOTH detector and posture are confident
-                if det.det_conf >= args.high_conf and det.posture in ("SITTING", "STANDING") and det.posture_conf >= 0.55:
-                    edge_dets.append(det)
-                else:
-                    uncertain_dets.append(det)
-
-        # Build face-blurred disjoint union crop collage (overlapping edge boxes fold in cleanly)
-        clusters, remaining_edge_dets = build_uncertain_clusters(
-            uncertain_dets, edge_dets, img_w, img_h, max_crops=args.max_crops
-        )
-        edge_sitting = sum(1 for d in remaining_edge_dets if d.posture == "SITTING")
-        edge_standing = sum(1 for d in remaining_edge_dets if d.posture == "STANDING")
-        crop_source_img = image if args.no_blur_faces else blur_faces_on_image(image, detections)
-        collage = build_crop_collage(crop_source_img, clusters)
+        if result.gemini_model and result.gemini_model != active_gemini_model:
+            print(f"  [INFO] Auto-selected active Gemini model: {result.gemini_model}")
+            active_gemini_model = result.gemini_model
 
         grid_path: Path | None = None
         if collage is not None:
             grid_path = args.output / f"{img_path.stem}_uncertain_grid.jpg"
             cv2.imwrite(str(grid_path), collage)
-
-        edge_ms = round((time.perf_counter() - t_edge) * 1000.0, 1)
-
-        # Stage 2: Single batched Gemini call (only on uncertain crops + advice)
-        gemini_used = False
-        gemini_ms = 0.0
-        gemini_sitting = 0
-        gemini_standing = 0
-        crop_resolutions_out: list[dict] = []
-        rec_en = ""
-        rec_mr = ""
-
-        if gemini_client is not None:
-            try:
-                g_resp, g_ms, resolved_model = call_gemini_cascade(
-                    client=gemini_client,
-                    model_name=active_gemini_model,
-                    coach_id=coach_id,
-                    edge_sitting=edge_sitting,
-                    edge_standing=edge_standing,
-                    clusters=clusters,
-                    collage_image=collage,
-                    seat_capacity=args.seat_capacity,
-                    standing_capacity=args.standing_capacity,
-                )
-                if resolved_model != active_gemini_model:
-                    print(f"  [INFO] Auto-selected active Gemini model: {resolved_model}")
-                    active_gemini_model = resolved_model
-                gemini_used = True
-                gemini_ms = round(g_ms, 1)
-
-                by_id = {r.crop_id: r for r in g_resp.crop_resolutions}
-                for cl in clusters:
-                    r = by_id.get(cl.crop_id)
-                    if r is not None:
-                        s_cnt = r.sitting_count if r.is_valid_person else 0
-                        st_cnt = r.standing_count if r.is_valid_person else 0
-                        gemini_sitting += s_cnt
-                        gemini_standing += st_cnt
-                        crop_resolutions_out.append(r.model_dump())
-                    else:
-                        gemini_sitting += cl.fallback_sitting
-                        gemini_standing += cl.fallback_standing
-                        crop_resolutions_out.append(
-                            {
-                                "crop_id": cl.crop_id,
-                                "is_valid_person": True,
-                                "sitting_count": cl.fallback_sitting,
-                                "standing_count": cl.fallback_standing,
-                                "reason": "Missing in Gemini response; used edge fallback.",
-                            }
-                        )
-                rec_en = g_resp.recommendation_en
-                rec_mr = g_resp.recommendation_mr
-            except Exception as exc:
-                print(f"  [WARN] Gemini call failed for {coach_id}: {exc}. Falling back to edge heuristic.")
-
-        if not gemini_used:
-            for cl in clusters:
-                gemini_sitting += cl.fallback_sitting
-                gemini_standing += cl.fallback_standing
-                crop_resolutions_out.append(
-                    {
-                        "crop_id": cl.crop_id,
-                        "is_valid_person": True,
-                        "sitting_count": cl.fallback_sitting,
-                        "standing_count": cl.fallback_standing,
-                        "reason": "Edge heuristic fallback (Gemini not called).",
-                    }
-                )
-
-        # Stage 3: Final deterministic capacity math
-        seats_occupied = edge_sitting + gemini_sitting
-        standing_people = edge_standing + gemini_standing
-        total_people = seats_occupied + standing_people
-        seats_unoccupied = max(0, args.seat_capacity - seats_occupied)
-        available_standing_spots = max(0, args.standing_capacity - standing_people)
-        occupancy_pct = min(100, round((total_people / max(total_capacity, 1)) * 100))
-        status = occupancy_status(occupancy_pct)
-        can_sit = seats_unoccupied > 0
-
-        if not rec_en:
-            rec_en, rec_mr = default_advice(coach_id, seats_unoccupied, available_standing_spots, status)
-
-        edge_resolved_people = edge_sitting + edge_standing
         out_img_path = args.output / img_path.name
 
+        rec = result.record
         coach_record = {
             "coach_id": coach_id,
             "source_image": str(img_path),
             "annotated_image": str(out_img_path),
             "uncertain_crops_grid": str(grid_path) if grid_path else None,
-            "seat_capacity": args.seat_capacity,
-            "standing_capacity": args.standing_capacity,
-            "total_people": total_people,
-            "seats_occupied": seats_occupied,
-            "seats_unoccupied": seats_unoccupied,
-            "standing_people": standing_people,
-            "available_standing_spots": available_standing_spots,
-            "occupancy_pct": occupancy_pct,
-            "status": status,
-            "can_sit": can_sit,
-            "cascade_stats": {
-                "edge_high_conf_sitting": edge_sitting,
-                "edge_high_conf_standing": edge_standing,
-                "edge_resolved_people": edge_resolved_people,
-                "escalated_detections": len(uncertain_dets),
-                "escalated_crops_count": len(clusters),
-                "gemini_resolved_sitting": gemini_sitting,
-                "gemini_resolved_standing": gemini_standing,
-                "gemini_used": gemini_used,
-                "faces_blurred": not args.no_blur_faces,
-                "edge_ms": edge_ms,
-                "gemini_ms": gemini_ms,
-            },
-            "crop_resolutions": crop_resolutions_out,
-            "recommendation_en": rec_en,
-            "recommendation_mr": rec_mr,
+            **{k: v for k, v in rec.items() if k != "coach_id"},
         }
-
+        stats = rec["cascade_stats"]
         vis_summary = {
             **coach_record,
-            "edge_resolved_people": edge_resolved_people,
-            "escalated_crops_count": len(clusters),
-            "gemini_used": gemini_used,
+            "edge_resolved_people": stats["edge_resolved_people"],
+            "escalated_crops_count": stats["escalated_crops_count"],
+            "gemini_used": stats["gemini_used"],
         }
-        annotated = draw_annotated_coach(image, detections, clusters, vis_summary)
-        cv2.imwrite(str(out_img_path), annotated)
-
+        cv2.imwrite(str(out_img_path), draw_annotated_coach(image, result.detections, result.clusters, vis_summary))
         coaches_out.append(coach_record)
         print(
-            f"{coach_id} ({img_path.name}): total={total_people} "
-            f"[seats: {seats_occupied}/{args.seat_capacity} occ, {seats_unoccupied} free | "
-            f"standing: {standing_people}, {available_standing_spots} spots left] "
-            f"| edge={edge_resolved_people}, escalated_crops={len(clusters)} "
-            f"({edge_ms:.0f}ms edge, {gemini_ms:.0f}ms gemini)"
+            f"{coach_id} ({img_path.name}): total={rec['total_people']} "
+            f"[seats: {rec['seats_occupied']}/{args.seat_capacity} occ, {rec['seats_unoccupied']} free | "
+            f"standing: {rec['standing_people']}, {rec['available_standing_spots']} spots left] "
+            f"| edge={stats['edge_resolved_people']}, escalated_crops={stats['escalated_crops_count']} "
+            f"({stats['edge_ms']:.0f}ms edge, {stats['gemini_ms']:.0f}ms gemini)"
         )
 
-    # Pick best coach to board (most unoccupied seats first, then most standing space)
     best_coach = None
     if coaches_out:
-        best = max(
-            coaches_out,
-            key=lambda c: (c["seats_unoccupied"], c["available_standing_spots"]),
-        )
+        best = max(coaches_out, key=lambda c: (c["seats_unoccupied"], c["available_standing_spots"]))
         best_coach = best["coach_id"]
 
     payload = {

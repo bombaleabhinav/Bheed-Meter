@@ -32,6 +32,25 @@ describe("recommend", () => {
     expect(r.reason.en).toContain("Coach 2");
   });
 
+  it("the control room's coach overrides the automatic pick (best door inside it, pinned reason)", () => {
+    const coaches = [
+      coach(1, 2, 88, "high", [[8, 0], [5, 1], [4, 1], [3, 0]]),
+      coach(2, 12, 64, "medium", [[3, 1], [7, 0], [1, 5], [2, 2]]),
+      coach(3, 0, 95, "crush", [[9, 0], [8, 0], [7, 0], [9, 0]]),
+    ];
+    const r = recommend(coaches, { coachNo: 1 })!;
+    expect(r.coach_no).toBe(1);
+    expect(r.door_id).toBe("C1-D3"); // 1 free seat, fewer standing than D2
+    expect(r.pinned).toBe(true);
+    expect(r.reason.en).toContain("control room");
+    expect(doorStates(coaches[0], r).find((d) => d.door_id === "C1-D3")?.status).toBe("recommended");
+    expect(doorStates(coaches[1], r).every((d) => d.status !== "recommended")).toBe(true);
+    // picking the automatic best is not "pinned"; unknown / null coach → automatic
+    expect(recommend(coaches, { coachNo: 2 })).toEqual(recommend(coaches));
+    expect(recommend(coaches, { coachNo: 9 })).toEqual(recommend(coaches));
+    expect(recommend(coaches, { coachNo: null })).toEqual(recommend(coaches));
+  });
+
   it("tie-breaks coaches on lowest load and doors on lowest standing", () => {
     const coaches = [
       coach(1, 6, 70, "high", [[1, 3], [1, 3], [0, 0], [0, 0]]),

@@ -13,7 +13,7 @@ export async function POST(req: Request) {
   if (!parsed.success) return badRequest(parsed.error);
   const snap = await getSnapshot(parsed.data.train_id);
   if (!snap) return notFound(`unknown train ${parsed.data.train_id}`);
-  const alerts = [...snap.liveAlerts, ...mockAlerts(parsed.data.train_id)];
+  const alerts = [...snap.liveAlerts, ...mockAlerts(parsed.data.train_id, Date.now(), snap.liveCoaches)];
   const out = await chat(snap.snapshot, alerts, parsed.data.question, parsed.data.history);
   return json(ChatResponse.parse(out));
 }

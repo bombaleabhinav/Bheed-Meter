@@ -12,6 +12,7 @@ import type {
   ZoneStatusValue,
 } from "@/lib/schemas";
 import { TRAIN_BY_ID, TRAIN_CONFIG, hashString, levelFor, seeded } from "./config";
+import sampleAnalyses from "./sample-analyses.json";
 import { freeSeatsFor, apportion } from "./snapshot";
 
 /** Default seat zones / doors per coach camera (used when the manager skips zone drawing). */
@@ -129,10 +130,34 @@ export interface MockAnalysisInput {
 }
 
 /**
- * Deterministic mock of the inference server's output: ~2 fps timeline where
- * people sway, sit down / get up and counts drift, so overlays look alive.
+ * Real cascade output (YOLO11-Pose + Gemini) for the three sample CCTV stills in backend/images,
+ * pre-computed by backend/export_samples.py. Images are served from /coaches/coach-{n}.jpg.
+ */
+const SAMPLES = sampleAnalyses as unknown as Record<string, Omit<AnalysisResult, "camera_id" | "train_id" | "coach_no">>;
+
+/** The analysis of the coach's sample still, for demo feeds (no clip, no custom zones). */
+export function sampleAnalysis(input: Pick<MockAnalysisInput, "camera_id" | "train_id" | "coach_no">): AnalysisResult | null {
+  const keys = Object.keys(SAMPLES);
+  if (!keys.length) return null;
+  const s = SAMPLES[String(((input.coach_no - 1) % keys.length) + 1)];
+  return s ? { ...s, camera_id: input.camera_id, train_id: input.train_id, coach_no: input.coach_no } : null;
+}
+
+/**
+ * Mock of the inference server. Demo feeds (no clip, no custom zones) get the real analysis of the
+ * coach's sample still; uploaded clips get a deterministic ~2 fps timeline where people sway,
+ * sit down / get up and counts drift, so overlays look alive.
  */
 export function mockAnalysis(input: MockAnalysisInput): AnalysisResult {
+  if (!input.duration_ms && !input.seat_zones?.length && !input.doors?.length) {
+    const sample = sampleAnalysis(input);
+    if (sample) return sample;
+  }
+  return simulatedAnalysis(input);
+}
+
+/** Deterministic simulated timeline (used for uploaded clips in mock mode). */
+export function simulatedAnalysis(input: MockAnalysisInput): AnalysisResult {
   const coachNo = input.coach_no;
   const layout = defaultLayout(coachNo);
   const zones = input.seat_zones?.length ? input.seat_zones : layout.seat_zones;

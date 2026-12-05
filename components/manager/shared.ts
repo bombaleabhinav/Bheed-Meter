@@ -123,7 +123,8 @@ export const coachColor = (coachNo: number) => COACH_COLORS[(coachNo - 1) % COAC
 
 /* -------------------------------- feeds ------------------------------- */
 
-export type FeedSource = "demo" | "upload" | "rtsp";
+/** demo = sample still / simulation · live = live looping-video cascade · upload = local clip · rtsp = registered camera */
+export type FeedSource = "demo" | "live" | "upload" | "rtsp";
 
 export interface Feed {
   coach_no: number;

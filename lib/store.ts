@@ -123,3 +123,28 @@ export async function loadReadings(trainId: string, now: number = Date.now()): P
   }
   return out;
 }
+
+/* ------------------------- rider focus (control room) ------------------------- */
+
+/** How long a control-room coach pick lasts without a refresh (the dashboard re-sends it every minute). */
+export const FOCUS_TTL_MS = 5 * 60_000;
+const focus = new Map<string, { coach_no: number; at: number }>();
+
+/**
+ * The coach the manager has selected on the dashboard for `trainId`; riders of that train are told to
+ * board it. Memory only (per server instance, like the demo store): it is short-lived UI state.
+ */
+export function setRiderFocus(trainId: string, coachNo: number | null, now: number = Date.now()): void {
+  if (coachNo == null) focus.delete(trainId);
+  else focus.set(trainId, { coach_no: coachNo, at: now });
+}
+
+export function getRiderFocus(trainId: string, now: number = Date.now()): number | null {
+  const f = focus.get(trainId);
+  if (!f) return null;
+  if (now - f.at > FOCUS_TTL_MS) {
+    focus.delete(trainId);
+    return null;
+  }
+  return f.coach_no;
+}

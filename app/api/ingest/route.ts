@@ -2,6 +2,7 @@ import { z } from "zod";
 import { AnalysisResult } from "@/lib/schemas";
 import { istIso } from "@/lib/mock/config";
 import { saveReading } from "@/lib/store";
+import { coachFromFrame } from "@/lib/live";
 import { badRequest, json, readJson } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
@@ -30,18 +31,9 @@ export async function POST(req: Request) {
 
   const now = Date.now();
   await saveReading({
+    ...coachFromFrame(analysis, frame),
     train_id: analysis.train_id,
-    coach_no: analysis.coach_no,
     camera_id: analysis.camera_id,
-    people: frame.occupancy.people,
-    seats_total: frame.occupancy.seats_total,
-    seats_free: frame.occupancy.seats_free,
-    load_pct: frame.occupancy.load_pct,
-    level: frame.occupancy.level,
-    doors: analysis.doors.map((d) => {
-      const s = frame.door_status.find((x) => x.door_id === d.door_id);
-      return { door_id: d.door_id, index: d.index, standing_near: s?.standing_near ?? 0, free_seats_near: s?.free_seats_near ?? 0 };
-    }),
     alerts: [...seen.values()].map(({ t_ms: at, a }) => ({
       id: `${analysis.camera_id}-${a.id}`,
       coach_no: analysis.coach_no,

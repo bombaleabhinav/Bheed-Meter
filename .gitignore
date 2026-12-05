@@ -9,3 +9,9 @@ out
 next-env.d.ts
 coverage
 artifact/dist
+__pycache__/
+*.pyc
+
+# local-only: explainer video project (node_modules, renders) and Supabase CLI state
+videos/
+supabase/.temp/

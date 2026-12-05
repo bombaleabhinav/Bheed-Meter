@@ -1,0 +1,95 @@
+# BheedMeter on a single VM: Next.js app + CV inference API behind Caddy (automatic HTTPS).
+#
+#   cp .env.example .env    # fill in DOMAIN + any optional keys
+#   docker compose up -d --build
+#
+# Values in .env are used two ways:
+#  - NEXT_PUBLIC_* are passed as build args (they are inlined into the browser bundle at build time,
+#    so changing them needs `docker compose up -d --build`);
+#  - everything else is read by the containers at runtime.
+#
+# Routing (Caddyfile): /infer/* → inference API (manager sign-in required), everything else → app.
+
+services:
+  app:
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-}
+        # Browser uploads go same-origin to Caddy's /infer route (no CORS, gated by the manager login).
+        NEXT_PUBLIC_INFERENCE_URL: ${NEXT_PUBLIC_INFERENCE_URL:-/infer}
+        NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:-}
+        NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY:-}
+    image: bheedmeter:latest
+    env_file: .env
+    environment:
+      PORT: "8080"
+      HOSTNAME: 0.0.0.0
+      INFERENCE_URL: ${INFERENCE_URL:-http://inference:8000}
+    expose:
+      - "8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  inference:
+    build: ./backend
+    image: bheedmeter-inference:latest
+    environment:
+      # Vertex AI Express Mode key for the CV cascade (separate from the app's GEMINI_API_KEY).
+      GEMINI_API_KEY: ${VERTEX_API_KEY:-}
+      GOOGLE_GENAI_USE_VERTEXAI: ${CASCADE_USE_VERTEXAI:-true}
+      CASCADE_GEMINI_MODEL: ${CASCADE_GEMINI_MODEL:-gemini-3-flash-preview}
+      SAMPLE_MEDIA_BASE: /coaches
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+      # Uploaded clips: frames analysed per second / per clip (more = smoother rider sync, slower analysis)
+      VIDEO_FPS: ${VIDEO_FPS:-2}
+      VIDEO_MAX_FRAMES: ${VIDEO_MAX_FRAMES:-30}
+      # Live looping-video cascade (GET /live): runs while someone is watching, pauses after LIVE_IDLE_S
+      LIVE_ENABLED: ${LIVE_ENABLED:-true}
+      LIVE_INTERVAL_S: ${LIVE_INTERVAL_S:-2.5}
+      # torch: stay within the VM's cores, leave room for the web app
+      OMP_NUM_THREADS: ${INFERENCE_THREADS:-2}
+    expose:
+      - "8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  caddy:
+    image: caddy:2.8.4-alpine
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env (your domain, or <vm-ip-with-dashes>.sslip.io)}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  caddy_data:
+  caddy_config:

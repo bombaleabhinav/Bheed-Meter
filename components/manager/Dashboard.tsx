@@ -4,8 +4,8 @@ import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 import { z } from "zod";
-import { AlertTriangle, Camera as CameraIcon, Clock, Cpu, Database, LogOut, Plus, RefreshCw, Sparkles, TrainFront, Video } from "lucide-react";
-import { AnalysisResult, Insights, TrainSnapshot, type Alert } from "@/lib/schemas";
+import { AlertTriangle, Camera as CameraIcon, Clock, Cpu, Database, ExternalLink, Loader2, LogOut, Plus, RefreshCw, Sparkles, TrainFront, Upload, Video } from "lucide-react";
+import { AnalysisResult, Camera, Insights, LiveFeed, RiderView, TrainSnapshot, type Alert } from "@/lib/schemas";
 import { DEFAULT_TRAIN_ID, LINE, TRAINS, TRAIN_CONFIG, stationName } from "@/lib/mock/config";
 import { recommend } from "@/lib/recommend";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,7 @@ import { VideoOverlay } from "./VideoOverlay";
 import { CoachMap } from "./CoachMap";
 import { InsightsPanel } from "./InsightsPanel";
 import { AddCameraDialog, type AddedCamera } from "./AddCameraDialog";
+import { ingest, ingestFrame, probeVideo, runAnalysis } from "./analyzeClient";
 
 // three.js is ~600 kB — load it only on the client, after the dashboard shell.
 const Train3D = dynamic(() => import("@/components/train3d/Train3D").then((m) => m.Train3D), {
@@ -28,6 +29,7 @@ import {
   defaultCameraId,
   feedKey,
   getJson,
+  istClock,
   nearestFrameIndex,
   postJson,
   timelineDuration,
@@ -35,6 +37,22 @@ import {
 } from "./shared";
 
 const COACHES = Array.from({ length: TRAIN_CONFIG.coaches }, (_, i) => i + 1);
+
+// Module-level (stable identity): SWR restarts its poll timer whenever `refreshInterval` changes, and an
+// inline function would change on every render of the (frequently re-rendering) dashboard.
+const liveInterval = (d?: { data: LiveFeed }) => d?.data.sample_interval_ms ?? 2500;
+
+/** GET /api/live, keeping which backend answered (live inference server vs wall-clock replay). */
+async function fetchLive(url: string): Promise<{ data: LiveFeed; source: "inference" | "mock"; offsetMs: number }> {
+  const sent = Date.now();
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error(`live feed: HTTP ${res.status}`);
+  const data = LiveFeed.parse(await res.json());
+  // Server clock − browser clock (midpoint of the request), so the player can follow the server's loop.
+  const offsetMs = data.server_time_ms - Math.round((sent + Date.now()) / 2);
+  return { data, source: res.headers.get("x-bm-source") === "inference" ? "inference" : "mock", offsetMs };
+}
+const DEMO_TICKET = "DEMO-TICKET-001";
 
 const Health = z.object({ inference: z.string(), gemini: z.string(), storage: z.string() });
 const Session = z.object({
@@ -53,6 +71,11 @@ export function Dashboard() {
   const [addOpen, setAddOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [dropJob, setDropJob] = useState<{ coach: number; name: string; pct: number; stage: string; error?: string } | null>(null);
+  // "Riders follow selection": the coach on screen becomes the one riders of this train are told to board.
+  const [followSel, setFollowSel] = useState(true);
+  const trainTouched = useRef(false);
 
   /* --------------------------- polling data --------------------------- */
   const snap = useSWR(`/api/trains/${trainId}`, (u: string) => getJson(u, TrainSnapshot), {
@@ -64,8 +87,32 @@ export function Dashboard() {
     keepPreviousData: true,
   });
   const health = useSWR("/api/health", (u: string) => getJson(u, Health), { revalidateOnFocus: false });
+  // The demo rider ticket follows whichever train arrives next at its station.
+  const riderDemo = useSWR(`/api/track/${DEMO_TICKET}`, (u: string) => getJson(u, RiderView), { refreshInterval: 15_000, revalidateOnFocus: false });
+  const riderTrainId = riderDemo.data?.next_train?.train_id ?? null;
+  useEffect(() => {
+    // Open on the rider's train so a dropped clip shows up on their ticket page (until the manager picks a train).
+    if (riderTrainId && !trainTouched.current) setTrainId(riderTrainId);
+  }, [riderTrainId]);
   const session = useSWR("/api/auth", (u: string) => getJson(u, Session), { revalidateOnFocus: false });
+  // Live looping-video cascade: the JSON updates every tick (2.5 s).
+  const liveSwr = useSWR("/api/live", fetchLive, {
+    refreshInterval: liveInterval,
+    revalidateOnFocus: false,
+    keepPreviousData: true,
+  });
+  const liveData = liveSwr.data?.data.train_id === trainId ? liveSwr.data.data : undefined;
+  const liveTrainRef = useRef<string | null>(null);
+  liveTrainRef.current = liveSwr.data?.data.train_id ?? null;
+  // Clock offset only moves when it really changed, so the player doesn't re-seek on every poll.
+  const [clockOffset, setClockOffset] = useState(0);
+  const polledOffset = liveSwr.data?.offsetMs;
+  useEffect(() => {
+    if (polledOffset !== undefined && Math.abs(polledOffset - clockOffset) > 250) setClockOffset(polledOffset);
+  }, [polledOffset, clockOffset]);
 
+  const snapMutate = snap.mutate;
+  const insightsMutate = insights.mutate;
   const snapshot = snap.data?.train_id === trainId ? snap.data : undefined;
   const ins = insights.data?.train_id === trainId ? insights.data : undefined;
 
@@ -80,13 +127,21 @@ export function Dashboard() {
       setFeeds((f) => ({
         ...f,
         [key]: {
-          ...(f[key] ?? { coach_no: c, camera_id, camera_name: `${camera_id} (demo)`, source: "demo", videoUrl: null, analysis: null }),
+          ...(f[key] ?? { coach_no: c, camera_id, camera_name: camera_id, source: "demo", videoUrl: null, analysis: null }),
           status: "loading",
           error: undefined,
         },
       }));
       postJson("/api/analyze", { camera_id, train_id: trainId, coach_no: c }, AnalysisResult)
-        .then(({ data, res }) =>
+        .then(({ data, res }) => {
+          // Real CCTV analysis (sample still) → it becomes this coach's live reading for the snapshot,
+          // 3D train, rider page and Gemini insights — same as an uploaded clip.
+          if (data.media?.kind === "image" && feedsRef.current[key]?.source !== "upload" && liveTrainRef.current !== trainId) {
+            void ingest(data).then(() => {
+              void snapMutate();
+              void insightsMutate();
+            });
+          }
           setFeeds((f) => {
             const cur = f[key];
             if (!cur || cur.source === "upload") return f;
@@ -94,14 +149,27 @@ export function Dashboard() {
               ...f,
               [key]: { ...cur, analysis: data, status: "ready", analysisSource: res.headers.get("x-bm-source") === "inference" ? "inference" : "mock" },
             };
-          }),
-        )
+          });
+        })
         .catch((e: unknown) => {
           requested.current.delete(key);
           setFeeds((f) => (f[key] ? { ...f, [key]: { ...f[key], status: "error", error: e instanceof Error ? e.message : "failed" } } : f));
         });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trainId, reloadTick]);
+
+  // Readings expire after 10 min (READING_TTL_MS); keep the still-based coaches live while the dashboard is open.
+  useEffect(() => {
+    const id = setInterval(() => {
+      for (const f of Object.values(feedsRef.current)) {
+        if (f.source === "demo" && f.analysis?.media?.kind === "image" && f.analysis.train_id === trainId && liveTrainRef.current !== trainId) void ingest(f.analysis);
+      }
+      void snapMutate();
+    }, 4 * 60_000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trainId]);
 
   // Revoke local clip URLs on unmount.
   const feedsRef = useRef(feeds);
@@ -113,9 +181,67 @@ export function Dashboard() {
     [],
   );
 
-  const feed = feeds[feedKey(trainId, activeCoach)];
+  // Live coaches replace the demo feeds of the live train; an uploaded clip still wins for its coach.
+  const liveSource = liveSwr.data?.source;
+  const viewFeeds = useMemo(() => {
+    if (!liveData) return feeds;
+    const out = { ...feeds };
+    for (const c of liveData.coaches) {
+      const key = feedKey(trainId, c.coach_no);
+      if (out[key]?.source === "upload") continue;
+      out[key] = {
+        coach_no: c.coach_no,
+        camera_id: c.analysis?.camera_id ?? `LIVE-C${c.coach_no}`,
+        camera_name: `${c.coach_id} · live CCTV loop`,
+        source: "live",
+        status: c.analysis ? "ready" : "loading",
+        analysis: c.analysis,
+        videoUrl: c.video.url,
+        analysisSource: liveSource,
+      };
+    }
+    return out;
+  }, [feeds, liveData, trainId, liveSource]);
+  const feed = viewFeeds[feedKey(trainId, activeCoach)];
+  const liveCoach = feed?.source === "live" ? liveData?.coaches.find((c) => c.coach_no === activeCoach) : undefined;
+
+  // While an uploaded clip plays, publish the frame on screen so the snapshot, 3D train and riders'
+  // ticket pages follow the video (throttled; paused video → no new frames → no requests).
+  const lastSync = useRef(0);
+  const [syncedAt, setSyncedAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (feed?.source !== "upload" || !feed.analysis || activeIdx < 0) return;
+    const now = Date.now();
+    if (now - lastSync.current < 1500) return;
+    lastSync.current = now;
+    void ingestFrame(feed.analysis, activeIdx).then(() => setSyncedAt(Date.now()));
+  }, [feed, activeIdx]);
+  const liveSync = feed?.source === "upload" && syncedAt !== null && Date.now() - syncedAt < 6000;
   const frame = feed?.analysis && activeIdx >= 0 ? feed.analysis.frames[Math.min(activeIdx, feed.analysis.frames.length - 1)] : undefined;
-  const rec = useMemo(() => (snapshot ? recommend(snapshot.coaches) : null), [snapshot]);
+  const pinnedCoach = followSel ? activeCoach : null;
+  const rec = useMemo(() => (snapshot ? recommend(snapshot.coaches, { coachNo: pinnedCoach }) : null), [snapshot, pinnedCoach]);
+
+  // Publish the selection for this train (re-sent every minute; the server forgets it after 5 min), and
+  // clear it from a train the dashboard has switched away from.
+  const trainIdRef = useRef(trainId);
+  trainIdRef.current = trainId;
+  useEffect(() => {
+    const train = trainId;
+    const send = () =>
+      postJson("/api/focus", { train_id: train, coach_no: pinnedCoach }, z.unknown())
+        .then(() => {
+          void snapMutate();
+          void riderDemo.mutate();
+        })
+        .catch((e: unknown) => console.warn("[focus] failed:", e));
+    void send();
+    const id = pinnedCoach ? setInterval(send, 60_000) : undefined;
+    return () => {
+      if (id) clearInterval(id);
+      if (trainIdRef.current !== train) void postJson("/api/focus", { train_id: train, coach_no: null }, z.unknown()).catch(() => undefined);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trainId, pinnedCoach]);
 
   /* ------------------------------ actions ------------------------------ */
   const selectCoach = useCallback((c: number) => {
@@ -177,6 +303,35 @@ export function Dashboard() {
     [selectCoach, snap, insights],
   );
 
+  /** Drag-and-drop: analyse a clip for the coach on screen with the default layout — no dialog. */
+  const analyzeDropped = useCallback(
+    async (file: File) => {
+      const coach = activeCoach;
+      if (!file.type.startsWith("video/")) {
+        setDropJob({ coach, name: file.name, pct: 0, stage: "", error: "Drop a video file (MP4 or WebM)." });
+        return;
+      }
+      const videoUrl = URL.createObjectURL(file);
+      setDropJob({ coach, name: file.name, pct: 0, stage: "Preparing…" });
+      try {
+        const meta = await probeVideo(videoUrl);
+        const { data: camera } = await postJson(
+          "/api/cameras",
+          { name: `Coach ${coach} · ${file.name}`.slice(0, 80), train_id: trainId, coach_no: coach, source_type: "upload", rtsp_url: null, seat_zones: null, doors: null },
+          Camera,
+        );
+        const out = await runAnalysis({ file, camera, meta, onProgress: (pct, stage) => setDropJob((j) => (j ? { ...j, pct, stage } : j)) });
+        await ingest(out.analysis);
+        onAdded({ camera, analysis: out.analysis, videoUrl, analysisSource: out.source, note: out.note });
+        setDropJob(null);
+      } catch (e) {
+        URL.revokeObjectURL(videoUrl);
+        setDropJob({ coach, name: file.name, pct: 0, stage: "", error: e instanceof Error ? e.message : "Analysis failed" });
+      }
+    },
+    [activeCoach, trainId, onAdded],
+  );
+
   const logout = async () => {
     await fetch("/api/auth", { method: "DELETE" }).catch(() => undefined);
     // The static demo build (artifact/) routes in-page instead of navigating to a server route.
@@ -191,6 +346,7 @@ export function Dashboard() {
       <TopBar
         trainId={trainId}
         onTrain={(t) => {
+          trainTouched.current = true;
           setTrainId(t);
           setActiveIdx(-1);
           setSeek(null);
@@ -203,8 +359,59 @@ export function Dashboard() {
       />
 
       <main className="mx-auto grid max-w-[1680px] gap-4 p-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        {/* Live feed */}
-        <Card className="self-start">
+        {/* Live feed — also a drop zone for video clips */}
+        <Card
+          className={cn("relative self-start transition-shadow", dragOver && "ring-2 ring-brand-500 ring-offset-2")}
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes("Files")) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            if (!dragOver) setDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            const f = e.dataTransfer.files?.[0];
+            if (f && !dropJob?.stage) void analyzeDropped(f);
+          }}
+        >
+          {dragOver && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 rounded-[inherit] bg-white/85 text-center backdrop-blur-sm">
+              <Upload className="h-8 w-8 text-brand-600" aria-hidden />
+              <p className="text-base font-semibold text-zinc-950">Drop to analyse Coach {activeCoach}</p>
+              <p className="text-xs text-muted-foreground">{trainId} · YOLO11-Pose + Gemini · the video never leaves this browser except to the inference server</p>
+            </div>
+          )}
+          {dropJob && (
+            <div className="absolute inset-x-4 top-16 z-10 rounded-xl border bg-white/95 p-3 text-sm shadow-float" role="status">
+              {dropJob.error ? (
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-red-600">
+                    <AlertTriangle className="mr-1 inline h-4 w-4" aria-hidden />
+                    {dropJob.name}: {dropJob.error}
+                  </span>
+                  <button className="text-xs text-zinc-500 hover:text-zinc-950" onClick={() => setDropJob(null)}>
+                    Dismiss
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2 font-medium">
+                    <Loader2 className="h-4 w-4 animate-spin text-brand-600" aria-hidden />
+                    Coach {dropJob.coach} · {dropJob.name}
+                    <span className="ml-auto text-xs tabular text-muted-foreground">{dropJob.pct}%</span>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">{dropJob.stage}</p>
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-100">
+                    <div className="h-full rounded-full bg-brand-600 transition-all" style={{ width: `${dropJob.pct}%` }} />
+                  </div>
+                </>
+              )}
+            </div>
+          )}
           <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
             <CardTitle className="text-base">
               <Video className="h-4 w-4 text-brand-600" aria-hidden /> Live feed
@@ -212,12 +419,13 @@ export function Dashboard() {
             <Tabs value={String(activeCoach)} onValueChange={(v) => selectCoach(Number(v))}>
               <TabsList>
                 {COACHES.map((c) => {
-                  const f = feeds[feedKey(trainId, c)];
+                  const f = viewFeeds[feedKey(trainId, c)];
                   return (
                     <TabsTrigger key={c} value={String(c)}>
                       <span className="h-2 w-2 rounded-full" style={{ background: coachColor(c) }} aria-hidden />
                       Coach {c}
                       {f?.source === "upload" && <CameraIcon className="h-3 w-3 text-emerald-600" aria-label="uploaded clip" />}
+                      {f?.source === "live" && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-500" aria-label="live" />}
                     </TabsTrigger>
                   );
                 })}
@@ -230,11 +438,73 @@ export function Dashboard() {
               <span>
                 {feed?.source === "upload"
                   ? "Local clip · plays only in this browser, never stored"
-                  : feed?.source === "rtsp"
+                  : feed?.source === "live"
+                    ? `Live CCTV loop · ${liveCoach?.source_video ?? "demo video"} · sampled every ${((liveData?.sample_interval_ms ?? 2500) / 1000).toFixed(1)} s`
+                    : feed?.source === "rtsp"
                     ? "RTSP camera"
-                    : "Demo camera · simulated interior"}
+                    : feed?.analysis?.media?.kind === "image"
+                      ? "Pune Metro coach interior · CCTV still"
+                      : "Demo camera · simulated interior"}
               </span>
-              {feed?.analysisSource && <span>results: {feed.analysisSource === "inference" ? "inference server" : "mock inference"}</span>}
+              {feed?.analysisSource && (
+                <span>
+                  results:{" "}
+                  {feed.analysisSource === "inference"
+                    ? "live inference server"
+                    : feed.source === "live"
+                      ? "replayed YOLO cascade (no inference server)"
+                      : feed.analysis?.summary
+                      ? "pre-computed YOLO + Gemini cascade"
+                      : "mock inference"}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-muted/60 px-3 py-1.5 text-[11px] text-muted-foreground">
+              <span className="flex items-center gap-1">
+                <Upload className="h-3 w-3" aria-hidden /> Drag a video onto this card to analyse Coach {activeCoach}
+              </span>
+              <label className="flex cursor-pointer items-center gap-1.5 font-medium text-foreground">
+                <input
+                  type="checkbox"
+                  className="h-3.5 w-3.5 accent-brand-600"
+                  checked={followSel}
+                  onChange={(e) => setFollowSel(e.target.checked)}
+                />
+                Riders follow selection
+                {followSel && <span className="font-normal text-muted-foreground">(board Coach {activeCoach})</span>}
+              </label>
+              {riderTrainId && (
+                <span>
+                  Rider ticket <code>{DEMO_TICKET}</code> is waiting for{" "}
+                  {riderTrainId === trainId ? (
+                    <strong className="text-foreground">this train</strong>
+                  ) : (
+                    <button
+                      className="font-medium text-brand-600 underline-offset-2 hover:underline"
+                      onClick={() => {
+                        trainTouched.current = false;
+                        setTrainId(riderTrainId);
+                        setActiveIdx(-1);
+                        setSeek(null);
+                      }}
+                    >
+                      {riderTrainId} (switch)
+                    </button>
+                  )}
+                </span>
+              )}
+              {liveData && feed?.source === "live" && (
+                <LiveTicker live={liveData} coach={liveCoach} />
+              )}
+              {liveSync && (
+                <span className="flex items-center gap-1 font-medium text-emerald-700">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" aria-hidden /> Syncing to riders
+                </span>
+              )}
+              <a href={`/track/${DEMO_TICKET}`} target="_blank" rel="noreferrer" className="ml-auto flex items-center gap-1 font-medium text-brand-600 hover:underline">
+                Open rider view <ExternalLink className="h-3 w-3" aria-hidden />
+              </a>
             </div>
 
             {feed?.source === "rtsp" && (
@@ -259,12 +529,18 @@ export function Dashboard() {
                 videoUrl={feed?.videoUrl ?? null}
                 seek={seek && seek.coach === activeCoach ? seek : null}
                 onFrame={setActiveIdx}
-                label={feed?.camera_id}
+                label={feed?.source === "live" ? `Coach ${activeCoach}` : feed?.camera_id}
+                live={
+                  feed?.source === "live" && liveCoach
+                    ? { clockOffsetMs: clockOffset, durationMs: liveCoach.video.duration_ms, caption: `tick #${liveData?.cycle ?? 0}` }
+                    : null
+                }
               />
             )}
 
             <Chips frame={frame} analysis={feed?.analysis ?? null} index={activeIdx} />
-            <Legend />
+            {feed?.analysis?.summary && <CascadeSummary summary={feed.analysis.summary} />}
+            <Legend live={feed?.source === "live"} />
           </CardContent>
         </Card>
 
@@ -279,15 +555,23 @@ export function Dashboard() {
             <p className="text-xs text-muted-foreground">
               {rec ? (
                 <>
-                  Rider recommendation: <span className="font-semibold text-emerald-600">Coach {rec.coach_no}, Door {rec.door_index}</span> ·{" "}
-                  {rec.free_seats_near} free seats nearby
+                  Rider recommendation{rec.pinned ? " (control room)" : ""}:{" "}
+                  <span className="font-semibold text-emerald-600">Coach {rec.coach_no}, Door {rec.door_index}</span> · {rec.free_seats_near} free seats nearby
                 </>
               ) : (
                 "—"
               )}
             </p>
           </div>
-          <TrainPanel trainId={trainId} feeds={feeds} snapshot={snapshot} activeCoach={activeCoach} activeIdx={activeIdx} onSelect={selectCoach} />
+          <TrainPanel
+            trainId={trainId}
+            feeds={viewFeeds}
+            snapshot={snapshot}
+            activeCoach={activeCoach}
+            activeIdx={activeIdx}
+            pinnedCoach={pinnedCoach}
+            onSelect={selectCoach}
+          />
         </section>
       </main>
 
@@ -438,17 +722,63 @@ function Chips({ frame, analysis, index }: { frame?: AnalysisResult["frames"][nu
   );
 }
 
-function Legend() {
+function CascadeSummary({ summary }: { summary: NonNullable<AnalysisResult["summary"]> }) {
+  return (
+    <div className="rounded-xl border border-brand-100 bg-brand-50/60 px-3 py-2 text-xs leading-relaxed">
+      <p className="flex items-start gap-1.5 text-zinc-800">
+        <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-600" aria-hidden />
+        <span>{summary.recommendation_en}</span>
+      </p>
+      <p className="mt-1 pl-5 text-[11px] text-muted-foreground">
+        {summary.edge_resolved_people} people resolved on the edge (YOLO11-Pose) · {summary.escalated_crops} uncertain{" "}
+        {summary.escalated_crops === 1 ? "crop" : "crops"} {summary.gemini_used ? `checked by ${summary.gemini_model ?? "Gemini"}` : "resolved by edge heuristics"} · faces blurred
+      </p>
+    </div>
+  );
+}
+
+function Legend({ live = false }: { live?: boolean }) {
   const sw = (cls: string) => <span className={cn("inline-block h-3 w-3 rounded-sm", cls)} aria-hidden />;
   return (
     <p className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
       <span className="flex items-center gap-1">{sw("border border-white")} person</span>
-      <span className="flex items-center gap-1">{sw("bg-emerald-500/60")} seats free</span>
-      <span className="flex items-center gap-1">{sw("bg-amber-500/60")} partial</span>
-      <span className="flex items-center gap-1">{sw("bg-red-500/60")} full</span>
-      <span className="flex items-center gap-1">{sw("bg-brand-600")} door tag</span>
+      {!live && (
+        <>
+          <span className="flex items-center gap-1">{sw("bg-emerald-500/60")} seats free</span>
+          <span className="flex items-center gap-1">{sw("bg-amber-500/60")} partial</span>
+          <span className="flex items-center gap-1">{sw("bg-red-500/60")} full</span>
+          <span className="flex items-center gap-1">{sw("bg-brand-600")} door tag</span>
+        </>
+      )}
       <span className="flex items-center gap-1">{sw("border-2 border-red-500")} anomaly</span>
     </p>
+  );
+}
+
+/** "● LIVE · tick #N · updated hh:mm:ss · cached scene · best: Coach k" — visibly updates every tick. */
+function LiveTicker({ live, coach }: { live: LiveFeed; coach?: LiveFeed["coaches"][number] }) {
+  const stats = (coach?.record?.cascade_stats ?? null) as { cache_hit?: boolean; edge_ms?: number; gemini_ms?: number } | null;
+  return (
+    <span className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-zinc-700" aria-live="polite">
+      <span className="flex items-center gap-1 text-red-600">
+        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-500" aria-hidden /> LIVE
+      </span>
+      {live.status === "warming" ? (
+        <span>warming up the cascade…</span>
+      ) : (
+        <>
+          <span className="tabular">tick #{live.cycle}</span>
+          {live.updated_at && <span className="tabular">updated {istClock(live.updated_at)}</span>}
+          {coach?.latest && <span className="tabular">video {(coach.latest.t_ms / 1000).toFixed(2)} s</span>}
+          {stats && (
+            <span className="tabular text-muted-foreground">
+              {stats.cache_hit ? "cached scene" : `edge ${Math.round(stats.edge_ms ?? 0)} ms${stats.gemini_ms ? ` · Gemini ${Math.round(stats.gemini_ms)} ms` : ""}`}
+            </span>
+          )}
+          {live.best_coach_no && <span className="text-muted-foreground">cascade pick: Coach {live.best_coach_no}</span>}
+        </>
+      )}
+    </span>
   );
 }
 
@@ -479,6 +809,7 @@ function TrainPanel({
   snapshot,
   activeCoach,
   activeIdx,
+  pinnedCoach,
   onSelect,
 }: {
   trainId: string;
@@ -486,10 +817,11 @@ function TrainPanel({
   snapshot?: TrainSnapshot;
   activeCoach: number;
   activeIdx: number;
+  pinnedCoach: number | null;
   onSelect: (c: number) => void;
 }) {
   const [no3d, setNo3d] = useState(false);
-  const liveKey = COACHES.filter((c) => feeds[feedKey(trainId, c)]?.source === "upload").join(",");
+  const liveKey = COACHES.filter((c) => ["upload", "live"].includes(feeds[feedKey(trainId, c)]?.source ?? "")).join(",");
   const live = useMemo(() => (liveKey ? liveKey.split(",").map(Number) : []), [liveKey]);
   const destination = snapshot ? (snapshot.direction === "towards_maan" ? "MAAN" : "PCMC") : "";
 
@@ -501,7 +833,7 @@ function TrainPanel({
         snapshot={snapshot}
         activeCoach={activeCoach}
         activeIdx={activeIdx}
-        recommendedDoorId={snapshot ? (recommend(snapshot.coaches)?.door_id ?? null) : null}
+        recommendedDoorId={snapshot ? (recommend(snapshot.coaches, { coachNo: pinnedCoach })?.door_id ?? null) : null}
         onSelect={onSelect}
       />
     );
@@ -520,6 +852,7 @@ function TrainPanel({
           stationName={snapshot ? stationName(snapshot.current_station_id) : undefined}
           coachTags
           onUnsupported={() => setNo3d(true)}
+          pinnedCoach={pinnedCoach}
         />
         <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-500">
           <span className="font-medium text-zinc-700">Hover a coach or door · click to inspect</span>
@@ -609,7 +942,7 @@ function CoachMapsRow({
             frameIndex={idx}
             recommendedDoorId={recommendedDoorId}
             active={c === activeCoach}
-            live={f?.source === "upload"}
+            live={f?.source === "upload" || f?.source === "live"}
             onSelect={() => onSelect(c)}
           />
         );

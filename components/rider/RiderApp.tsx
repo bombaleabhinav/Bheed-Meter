@@ -37,7 +37,8 @@ const LANG_KEY = "bm.lang";
 
 export function RiderApp({ ticketId }: { ticketId: string }) {
   const { data, error, isLoading, mutate } = useSWR(`/api/track/${encodeURIComponent(ticketId)}`, fetchView, {
-    refreshInterval: 5000,
+    // Short interval so the page follows a clip playing in the control room (live per-frame readings).
+    refreshInterval: 2500,
     revalidateOnFocus: true,
     keepPreviousData: true,
     shouldRetryOnError: (err: unknown) => !(err instanceof HttpError && err.status === 404),

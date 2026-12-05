@@ -9,6 +9,8 @@ import { mockAnalysis } from "@/lib/mock/analysis";
 import { STATION_BY_ID, directionFor, istIso, levelFor, platformFor } from "@/lib/mock/config";
 import { builtinTicket, newTicketId, withTrackUrl, type TicketRow } from "@/lib/mock/tickets";
 import { doorStates, recommend } from "@/lib/recommend";
+import { mockLive } from "@/lib/mock/live";
+import { forTrain, liveCoachValues, liveTrainId, readingOverridesLive } from "@/lib/live";
 import {
   AnalysisResult,
   Camera,
@@ -37,6 +39,13 @@ const READING_TTL_MS = 10 * 60_000;
 const readings = new Map<string, Reading>();
 const tickets = new Map<string, TicketRow>();
 const cameras = new Map<string, Camera>();
+/** Control-room coach pick per train (POST /api/focus); same 5-min expiry as lib/store.ts. */
+const FOCUS_TTL_MS = 5 * 60_000;
+const focus = new Map<string, { coach_no: number; at: number }>();
+function riderFocus(trainId: string, now = Date.now()): number | null {
+  const f = focus.get(trainId);
+  return f && now - f.at <= FOCUS_TTL_MS ? f.coach_no : null;
+}
 
 function getSnapshot(trainId: string, now = Date.now()) {
   const sim = simulateSnapshot(trainId, now);
@@ -44,8 +53,18 @@ function getSnapshot(trainId: string, now = Date.now()) {
   const liveAlerts: Alert[] = [];
   const live: number[] = [];
   let latest = 0;
+  // Same order as lib/train.ts: live looping-video cascade (rider's train), then ingested readings.
+  const liveState = liveTrainId(now) === trainId ? mockLive(now) : null;
+  const liveValues = liveState ? liveCoachValues(liveState) : new Map();
   const coaches = sim.coaches.map((c) => {
     const r = readings.get(`${trainId}:${c.coach_no}`);
+    const fresh = r && now - r.at <= READING_TTL_MS ? r : undefined;
+    const l = liveValues.get(c.coach_no);
+    if (l && !(fresh && readingOverridesLive({ camera_id: fresh.camera_id, coach_no: c.coach_no }, trainId))) {
+      live.push(c.coach_no);
+      if (liveState?.updated_at) latest = Math.max(latest, Date.parse(liveState.updated_at));
+      return { ...l, doors: l.doors.length ? l.doors : c.doors };
+    }
     if (!r || now - r.at > READING_TTL_MS) return c;
     live.push(c.coach_no);
     liveAlerts.push(...r.alerts);
@@ -71,7 +90,7 @@ function riderView(t: TicketRow, now = Date.now()) {
   const snap = next ? getSnapshot(next.train.train_id, now) : null;
   if (!next || !snap) return RiderView.parse({ ...base, next_train: null, following_train: null, recommendation: null, updated_at: istIso(now) });
   const { snapshot } = snap;
-  const rec = recommend(snapshot.coaches);
+  const rec = recommend(snapshot.coaches, { coachNo: riderFocus(snapshot.train_id, now) });
   const avg = snapshot.coaches.reduce((a, c) => a + c.load_pct, 0) / Math.max(1, snapshot.coaches.length);
   return RiderView.parse({
     ...base,
@@ -95,7 +114,31 @@ const notFound = (message: string) => ({ status: 404, body: { error: "not_found"
 const routes: Array<[string, RegExp, Handler]> = [
   ["GET", /^\/api\/health$/, () => ({ body: { ok: true, inference: "mock", gemini: "mock", storage: "browser" } })],
   ["GET", /^\/api\/auth$/, () => ({ body: { method: "passcode" } })],
+  [
+    "GET",
+    /^\/api\/live$/,
+    () => {
+      const now = Date.now();
+      const state = mockLive(now);
+      const train_id = liveTrainId(now) ?? "";
+      return {
+        body: { ...state, train_id, coaches: state.coaches.map((c) => ({ ...c, analysis: c.analysis ? forTrain(c.analysis, train_id) : null })) },
+        headers: { "x-bm-source": "mock" },
+      };
+    },
+  ],
   ["POST", /^\/api\/auth$/, () => ({ body: { ok: true } })],
+  [
+    "POST",
+    /^\/api\/focus$/,
+    (_m, body) => {
+      const b = body as { train_id?: string; coach_no?: number | null };
+      if (!b.train_id || !simulateSnapshot(b.train_id)) return notFound("unknown train");
+      if (b.coach_no == null) focus.delete(b.train_id);
+      else focus.set(b.train_id, { coach_no: b.coach_no, at: Date.now() });
+      return { body: { train_id: b.train_id, coach_no: riderFocus(b.train_id), ttl_ms: FOCUS_TTL_MS } };
+    },
+  ],
   ["DELETE", /^\/api\/auth$/, () => ({ body: { ok: true } })],
   [
     "GET",
@@ -111,7 +154,7 @@ const routes: Array<[string, RegExp, Handler]> = [
     (m) => {
       const s = getSnapshot(decodeURIComponent(m[1]));
       if (!s) return notFound("unknown train");
-      const ins = mockInsights(s.snapshot);
+      const ins = mockInsights(s.snapshot, Date.now(), s.live);
       const seen = new Set<string>();
       const alerts = [...s.liveAlerts, ...ins.alerts].filter((a) => {
         const k = `${a.camera_id}:${a.id}`;

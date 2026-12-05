@@ -10,5 +10,5 @@ export async function GET(_req: Request, { params }: { params: Promise<{ trainId
   const { trainId } = await params;
   const snap = await getSnapshot(decodeURIComponent(trainId));
   if (!snap) return notFound(`unknown train ${trainId}`);
-  return json(await getInsights(snap.snapshot, snap.liveAlerts));
+  return json(await getInsights(snap.snapshot, snap.liveAlerts, snap.liveCoaches));
 }

@@ -3,10 +3,14 @@ import { STATIONS, TRAIN_CONFIG, istIso, stationName } from "./config";
 import { anomaliesTimeline, defaultCameraId } from "./analysis";
 import { stationsInOrder } from "./snapshot";
 
-/** Alerts that the mock camera timelines raise (first appearance of each anomaly). */
-export function mockAlerts(trainId: string, now: number = Date.now()): Alert[] {
+/**
+ * Alerts that the simulated camera timelines raise (first appearance of each anomaly).
+ * Coaches listed in `liveCoaches` have real camera readings, so they get no scripted alerts.
+ */
+export function mockAlerts(trainId: string, now: number = Date.now(), liveCoaches: readonly number[] = []): Alert[] {
   const out: Alert[] = [];
   for (let c = 1; c <= TRAIN_CONFIG.coaches; c++) {
+    if (liveCoaches.includes(c)) continue;
     for (const a of anomaliesTimeline(c)) {
       out.push({
         id: a.id,
@@ -65,12 +69,12 @@ export function mockSummaries(snapshot: TrainSnapshot): Insights["summaries"] {
   });
 }
 
-export function mockInsights(snapshot: TrainSnapshot, now: number = Date.now()): Insights {
+export function mockInsights(snapshot: TrainSnapshot, now: number = Date.now(), liveCoaches: readonly number[] = []): Insights {
   return {
     train_id: snapshot.train_id,
     generated_at: istIso(now),
     summaries: mockSummaries(snapshot),
-    alerts: mockAlerts(snapshot.train_id, now),
+    alerts: mockAlerts(snapshot.train_id, now, liveCoaches),
     forecast: mockForecast(snapshot, now),
     source: "mock",
   };

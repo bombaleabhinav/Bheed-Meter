@@ -26,6 +26,23 @@ export const geminiEnabled = () => client() !== null;
 
 const TIMEOUT_MS = 12_000;
 
+type GenerateParams = Parameters<GoogleGenAI["models"]["generateContent"]>[0];
+
+/** Gemini often answers 503 "high demand" / 429 for a moment; retry briefly before falling back to mock. */
+async function generateWithRetry(c: GoogleGenAI, params: GenerateParams) {
+  const delays = [600, 1500];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await c.models.generateContent(params);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const transient = /(503|429)|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(msg);
+      if (!transient || attempt >= delays.length || params.config?.abortSignal?.aborted) throw e;
+      await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+  }
+}
+
 /** Tiny TTL cache (per instance) so polling doesn't burn Gemini quota. */
 const cache = new Map<string, { at: number; value: unknown }>();
 async function cached<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
@@ -40,7 +57,7 @@ async function cached<T>(key: string, ttlMs: number, fn: () => Promise<T>): Prom
 async function generateJson<T>(prompt: string, schema: Schema, validator: z.ZodType<T>, system: string): Promise<T> {
   const c = client();
   if (!c) throw new Error("GEMINI_API_KEY not set");
-  const res = await c.models.generateContent({
+  const res = await generateWithRetry(c, {
     model: geminiModel(),
     contents: prompt,
     config: {
@@ -102,15 +119,17 @@ const insightsSchema: Schema = {
   propertyOrdering: ["summaries", "forecast"],
 };
 
-export async function getInsights(snapshot: TrainSnapshot, extraAlerts: Alert[] = []): Promise<Insights> {
+export async function getInsights(snapshot: TrainSnapshot, extraAlerts: Alert[] = [], liveCoaches: readonly number[] = []): Promise<Insights> {
   const now = Date.now();
-  const base = mockInsights(snapshot, now);
+  const base = mockInsights(snapshot, now, liveCoaches);
   const alerts = dedupeAlerts([...extraAlerts, ...base.alerts]);
   if (!client()) return { ...base, alerts };
 
   const bucket = Math.floor(now / 30_000);
   try {
-    const g = await cached(`insights:${snapshot.train_id}:${bucket}:${snapshot.updated_at}`, 30_000, () => {
+    // Keyed on the coaches' levels, not updated_at: the live cascade bumps updated_at every 2.5 s.
+    const state = snapshot.coaches.map((c) => c.level[0]).join("");
+    const g = await cached(`insights:${snapshot.train_id}:${bucket}:${state}`, 30_000, () => {
       const order = stationsInOrder(snapshot.direction);
       const i = order.findIndex((s) => s.id === snapshot.current_station_id);
       const upcoming = base.forecast.map((f) => ({ station_id: f.station_id, name: stationName(f.station_id), eta: f.eta }));
@@ -171,7 +190,7 @@ export async function chat(
 ${JSON.stringify(snapshot)}
 Station names: ${JSON.stringify({ current: stationName(snapshot.current_station_id), next: stationName(snapshot.next_station_id) })}
 Active alerts JSON: ${JSON.stringify(alerts)}`;
-    const res = await c.models.generateContent({
+    const res = await generateWithRetry(c, {
       model: geminiModel(),
       contents: [
         { role: "user", parts: [{ text: context }] },
@@ -215,11 +234,13 @@ export async function riderReason(
 ): Promise<{ reason: LocalizedText; source: "gemini" | "mock" }> {
   if (!client()) return { reason: rec.reason, source: "mock" };
   const coach = snapshot.coaches.find((c) => c.coach_no === rec.coach_no);
-  const key = `reason:${snapshot.train_id}:${rec.coach_no}:${rec.door_index}:${rec.free_seats_near}:${coach?.level}`;
+  const key = `reason:${snapshot.train_id}:${rec.coach_no}:${rec.door_index}:${rec.free_seats_near}:${coach?.level}:${rec.pinned ? "pin" : "auto"}`;
   try {
     const reason = await cached(key, 5 * 60_000, () =>
       generateJson(
-        `A metro rider is about to board. Recommendation: Coach ${rec.coach_no}, Door ${rec.door_index}, about ${rec.free_seats_near} free seats near that door.
+        `A metro rider is about to board. Recommendation: Coach ${rec.coach_no}, Door ${rec.door_index}, about ${rec.free_seats_near} free seats near that door.${
+          rec.pinned ? " The metro control room chose this coach for riders (it is not necessarily the emptiest); say so, and don't claim it has the most seats." : ""
+        }
 Coaches: ${JSON.stringify(snapshot.coaches.map(({ coach_no, load_pct, level, seats_free }) => ({ coach_no, load_pct, level, seats_free })))}
 Write ONE friendly sentence (max 18 words) explaining why, in English ("en"), Marathi ("mr", Devanagari digits) and Hindi ("hi").`,
         reasonSchema,

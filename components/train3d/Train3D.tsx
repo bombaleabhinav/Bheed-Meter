@@ -20,6 +20,8 @@ export interface Train3DProps {
   className?: string;
   /** Called once if WebGL isn't available, so the parent can show a 2D fallback. */
   onUnsupported?: () => void;
+  /** Coach the control room sends riders to (overrides the automatic recommendation). */
+  pinnedCoach?: number | null;
 }
 
 /** Static top-down line-art model of the train at the platform, with traffic-light door guidance. */
@@ -35,6 +37,7 @@ export function Train3D({
   framing = "full",
   className,
   onUnsupported,
+  pinnedCoach = null,
 }: Train3DProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<TrainScene | null>(null);
@@ -69,7 +72,7 @@ export function Train3D({
 
   const state = useMemo<TrainViewState | null>(() => {
     if (!coaches?.length) return null;
-    const rec = recommend(coaches);
+    const rec = recommend(coaches, { coachNo: pinnedCoach });
     return {
       destination,
       stationName,
@@ -91,7 +94,7 @@ export function Train3D({
         })),
       })),
     };
-  }, [coaches, liveCoaches, activeCoach, destination, stationName]);
+  }, [coaches, liveCoaches, activeCoach, destination, stationName, pinnedCoach]);
 
   useEffect(() => {
     if (state && ready) sceneRef.current?.update(state);
