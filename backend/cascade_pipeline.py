@@ -291,38 +291,89 @@ def blur_faces_on_image(
     return blurred
 
 
+def boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    """Return True if two xyxy boxes intersect with positive area."""
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def box_union(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Return the tight bounding-box union of two xyxy boxes."""
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
 def build_uncertain_clusters(
     uncertain_dets: list[Detection],
+    edge_dets: list[Detection],
     img_w: int,
     img_h: int,
-    merge_iou: float = 0.20,
     pad_ratio: float = 0.25,
     max_crops: int = 9,
-) -> list[CropCluster]:
-    """Merge overlapping uncertain detections into non-overlapping padded crop clusters."""
-    # Sort lowest-confidence / largest area first so most impactful regions stay within max_crops
-    ordered = sorted(
-        uncertain_dets,
-        key=lambda d: (d.det_conf, -((d.box[2] - d.box[0]) * (d.box[3] - d.box[1]))),
+) -> tuple[list[CropCluster], list[Detection]]:
+    """Iteratively take the bounding-box union of any overlapping uncertain detections.
+
+    Also folds any high-confidence edge detection that overlaps a yellow union box
+    into that union cluster so edge counts and Gemini crop counts are strictly disjoint
+    (zero double-counting).
+    """
+    # Start with each uncertain detection as its own (union_box, members) group
+    groups: list[tuple[tuple[int, int, int, int], list[Detection]]] = [
+        (det.box, [det]) for det in uncertain_dets
+    ]
+
+    def merge_overlapping_groups() -> None:
+        changed = True
+        while changed:
+            changed = False
+            i = 0
+            while i < len(groups):
+                j = i + 1
+                while j < len(groups):
+                    if boxes_overlap(groups[i][0], groups[j][0]):
+                        merged_box = box_union(groups[i][0], groups[j][0])
+                        merged_dets = groups[i][1] + groups[j][1]
+                        groups[i] = (merged_box, merged_dets)
+                        groups.pop(j)
+                        changed = True
+                    else:
+                        j += 1
+                i += 1
+
+    merge_overlapping_groups()
+
+    # Fold any edge detection that overlaps an uncertain union box so regions stay disjoint
+    remaining_edge: list[Detection] = []
+    absorbed_any = True
+    current_edge = list(edge_dets)
+    while absorbed_any and groups:
+        absorbed_any = False
+        next_edge: list[Detection] = []
+        for det in current_edge:
+            hit_idx = next(
+                (idx for idx, (ubox, _) in enumerate(groups) if boxes_overlap(det.box, ubox)),
+                None,
+            )
+            if hit_idx is not None:
+                ubox, members = groups[hit_idx]
+                groups[hit_idx] = (box_union(ubox, det.box), members + [det])
+                absorbed_any = True
+            else:
+                next_edge.append(det)
+        current_edge = next_edge
+        if absorbed_any:
+            merge_overlapping_groups()
+    remaining_edge = current_edge
+
+    # Prioritize largest / lowest-confidence union clusters if there are more than max_crops
+    groups.sort(
+        key=lambda g: (
+            min(d.det_conf for d in g[1]),
+            -((g[0][2] - g[0][0]) * (g[0][3] - g[0][1])),
+        )
     )
 
-    groups: list[list[Detection]] = []
-    for det in ordered:
-        merged = False
-        for grp in groups:
-            if any(box_iou(det.box, other.box) >= merge_iou for other in grp):
-                grp.append(det)
-                merged = True
-                break
-        if not merged:
-            groups.append([det])
-
     clusters: list[CropCluster] = []
-    for idx, grp in enumerate(groups[:max_crops], start=1):
-        ux1 = min(d.box[0] for d in grp)
-        uy1 = min(d.box[1] for d in grp)
-        ux2 = max(d.box[2] for d in grp)
-        uy2 = max(d.box[3] for d in grp)
+    for idx, (union_box, grp) in enumerate(groups[:max_crops], start=1):
+        ux1, uy1, ux2, uy2 = union_box
 
         pad_x = max(16, int((ux2 - ux1) * pad_ratio))
         pad_y = max(16, int((uy2 - uy1) * pad_ratio))
@@ -355,7 +406,7 @@ def build_uncertain_clusters(
             )
         )
 
-    return clusters
+    return clusters, remaining_edge
 
 
 def build_crop_collage(
@@ -554,9 +605,10 @@ def default_advice(
 def draw_annotated_coach(
     image: np.ndarray,
     detections: list[Detection],
+    clusters: list[CropCluster],
     summary: dict,
 ) -> np.ndarray:
-    """Draw color-coded boxes (Green=Sitting, Cyan=Standing, Yellow=Gemini Escalated) + HUD."""
+    """Draw color-coded boxes (Green=Sitting, Cyan=Standing, Yellow=Gemini Union Crops) + HUD."""
     vis = image.copy()
     h, w = vis.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -564,12 +616,12 @@ def draw_annotated_coach(
     scale = max(0.45, min(w, h) / 1450.0)
     t_thick = max(1, int(round(scale * 2)))
 
+    # 1. Draw high-confidence edge detections
     for det in detections:
-        x1, y1, x2, y2 = det.box
         if det.escalated:
-            color = (0, 220, 255)  # Yellow -> escalated to Gemini
-            tag = f"CROP#{det.crop_id} {det.det_conf:.2f}"
-        elif det.posture == "SITTING":
+            continue
+        x1, y1, x2, y2 = det.box
+        if det.posture == "SITTING":
             color = (60, 210, 60)  # Green -> edge sitting
             tag = f"SIT {det.det_conf:.2f}"
         else:
@@ -586,7 +638,29 @@ def draw_annotated_coach(
             (x1 + 3, top + th + 2),
             font,
             scale,
-            (0, 0, 0) if det.escalated else (255, 255, 255),
+            (255, 255, 255),
+            t_thick,
+            cv2.LINE_AA,
+        )
+
+    # 2. Draw clean non-overlapping Yellow union boxes for escalated clusters
+    for cl in clusters:
+        x1, y1, x2, y2 = cl.merged_box
+        color = (0, 220, 255)
+        n_mem = len(cl.member_det_ids)
+        tag = f"CROP#{cl.crop_id} ({n_mem}x) {cl.avg_conf:.2f}" if n_mem > 1 else f"CROP#{cl.crop_id} {cl.avg_conf:.2f}"
+
+        cv2.rectangle(vis, (x1, y1), (x2, y2), color, thick)
+        (tw, th), base = cv2.getTextSize(tag, font, scale, t_thick)
+        top = max(0, y1 - th - base - 4)
+        cv2.rectangle(vis, (x1, top), (x1 + tw + 6, top + th + base + 4), color, -1)
+        cv2.putText(
+            vis,
+            tag,
+            (x1 + 3, top + th + 2),
+            font,
+            scale,
+            (0, 0, 0),
             t_thick,
             cv2.LINE_AA,
         )
@@ -783,8 +857,7 @@ def main() -> None:
         res = results[0]
 
         detections: list[Detection] = []
-        edge_sitting = 0
-        edge_standing = 0
+        edge_dets: list[Detection] = []
         uncertain_dets: list[Detection] = []
 
         if res.boxes is not None and len(res.boxes) > 0:
@@ -817,17 +890,16 @@ def main() -> None:
 
                 # Confidence Gate: resolve locally ONLY if BOTH detector and posture are confident
                 if det.det_conf >= args.high_conf and det.posture in ("SITTING", "STANDING") and det.posture_conf >= 0.55:
-                    if det.posture == "SITTING":
-                        edge_sitting += 1
-                    else:
-                        edge_standing += 1
+                    edge_dets.append(det)
                 else:
                     uncertain_dets.append(det)
 
-        # Build face-blurred uncertain crop collage
-        clusters = build_uncertain_clusters(
-            uncertain_dets, img_w, img_h, max_crops=args.max_crops
+        # Build face-blurred disjoint union crop collage (overlapping edge boxes fold in cleanly)
+        clusters, remaining_edge_dets = build_uncertain_clusters(
+            uncertain_dets, edge_dets, img_w, img_h, max_crops=args.max_crops
         )
+        edge_sitting = sum(1 for d in remaining_edge_dets if d.posture == "SITTING")
+        edge_standing = sum(1 for d in remaining_edge_dets if d.posture == "STANDING")
         crop_source_img = image if args.no_blur_faces else blur_faces_on_image(image, detections)
         collage = build_crop_collage(crop_source_img, clusters)
 
@@ -961,7 +1033,7 @@ def main() -> None:
             "escalated_crops_count": len(clusters),
             "gemini_used": gemini_used,
         }
-        annotated = draw_annotated_coach(image, detections, vis_summary)
+        annotated = draw_annotated_coach(image, detections, clusters, vis_summary)
         cv2.imwrite(str(out_img_path), annotated)
 
         coaches_out.append(coach_record)
