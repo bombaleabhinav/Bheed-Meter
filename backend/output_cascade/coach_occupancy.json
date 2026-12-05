@@ -1,0 +1,199 @@
+{
+  "pipeline": "confidence-gated-yolo11-pose-gemini-cascade",
+  "pose_model": "yolo11n-pose.pt",
+  "gemini_model": "gemini-3-flash-preview",
+  "low_conf_threshold": 0.2,
+  "high_conf_threshold": 0.65,
+  "best_coach_to_board": "Coach 2",
+  "coaches": [
+    {
+      "coach_id": "Coach 1",
+      "source_image": "images\\img1.jpeg",
+      "annotated_image": "output_cascade\\img1.jpeg",
+      "uncertain_crops_grid": "output_cascade\\img1_uncertain_grid.jpg",
+      "seat_capacity": 24,
+      "standing_capacity": 60,
+      "total_people": 13,
+      "seats_occupied": 4,
+      "seats_unoccupied": 20,
+      "standing_people": 9,
+      "available_standing_spots": 51,
+      "occupancy_pct": 15,
+      "status": "SEATS_AVAILABLE",
+      "can_sit": true,
+      "cascade_stats": {
+        "edge_high_conf_sitting": 0,
+        "edge_high_conf_standing": 1,
+        "edge_resolved_people": 1,
+        "escalated_detections": 16,
+        "escalated_crops_count": 9,
+        "gemini_resolved_sitting": 4,
+        "gemini_resolved_standing": 8,
+        "gemini_used": true,
+        "faces_blurred": true,
+        "edge_ms": 5493.7,
+        "gemini_ms": 10928.2
+      },
+      "crop_resolutions": [
+        {
+          "crop_id": 1,
+          "is_valid_person": true,
+          "sitting_count": 1,
+          "standing_count": 0,
+          "reason": "The back of a person's head is visible, seated on the metro bench."
+        },
+        {
+          "crop_id": 2,
+          "is_valid_person": true,
+          "sitting_count": 0,
+          "standing_count": 1,
+          "reason": "A partial view of a person standing in the aisle area is captured."
+        },
+        {
+          "crop_id": 3,
+          "is_valid_person": true,
+          "sitting_count": 0,
+          "standing_count": 1,
+          "reason": "One person is clearly standing while holding onto a grab handle."
+        },
+        {
+          "crop_id": 4,
+          "is_valid_person": true,
+          "sitting_count": 0,
+          "standing_count": 1,
+          "reason": "The top of a person's head is visible, standing in the crowded aisle."
+        },
+        {
+          "crop_id": 5,
+          "is_valid_person": true,
+          "sitting_count": 2,
+          "standing_count": 0,
+          "reason": "Two people are seated together on the bench within the target box."
+        },
+        {
+          "crop_id": 6,
+          "is_valid_person": true,
+          "sitting_count": 1,
+          "standing_count": 0,
+          "reason": "One person is sitting, identified by the back of their head against the seat."
+        },
+        {
+          "crop_id": 7,
+          "is_valid_person": true,
+          "sitting_count": 0,
+          "standing_count": 1,
+          "reason": "A person is standing in the central aisle area of the coach."
+        },
+        {
+          "crop_id": 8,
+          "is_valid_person": true,
+          "sitting_count": 0,
+          "standing_count": 2,
+          "reason": "Two people are standing close together in the aisle area."
+        },
+        {
+          "crop_id": 9,
+          "is_valid_person": true,
+          "sitting_count": 0,
+          "standing_count": 2,
+          "reason": "Two people are standing and holding onto the overhead grab handles."
+        }
+      ],
+      "recommendation_en": "The coach has plenty of available seats and standing space; boarding is highly recommended.",
+      "recommendation_mr": "डब्यात पुरेशी जागा आणि रिकाम्या जागा उपलब्ध आहेत; चढण्याची शिफारस केली जाते."
+    },
+    {
+      "coach_id": "Coach 2",
+      "source_image": "images\\img2.jpeg",
+      "annotated_image": "output_cascade\\img2.jpeg",
+      "uncertain_crops_grid": null,
+      "seat_capacity": 24,
+      "standing_capacity": 60,
+      "total_people": 2,
+      "seats_occupied": 2,
+      "seats_unoccupied": 22,
+      "standing_people": 0,
+      "available_standing_spots": 60,
+      "occupancy_pct": 2,
+      "status": "SEATS_AVAILABLE",
+      "can_sit": true,
+      "cascade_stats": {
+        "edge_high_conf_sitting": 2,
+        "edge_high_conf_standing": 0,
+        "edge_resolved_people": 2,
+        "escalated_detections": 0,
+        "escalated_crops_count": 0,
+        "gemini_resolved_sitting": 0,
+        "gemini_resolved_standing": 0,
+        "gemini_used": true,
+        "faces_blurred": true,
+        "edge_ms": 553.7,
+        "gemini_ms": 3754.0
+      },
+      "crop_resolutions": [],
+      "recommendation_en": "Coach 2 is nearly empty with 22 seats available, making it an excellent choice for boarding.",
+      "recommendation_mr": "डबा क्रमांक २ मध्ये २२ जागा रिकाम्या असल्याने प्रवासासाठी हा एक उत्तम पर्याय आहे."
+    },
+    {
+      "coach_id": "Coach 3",
+      "source_image": "images\\img3.jpeg",
+      "annotated_image": "output_cascade\\img3.jpeg",
+      "uncertain_crops_grid": "output_cascade\\img3_uncertain_grid.jpg",
+      "seat_capacity": 24,
+      "standing_capacity": 60,
+      "total_people": 11,
+      "seats_occupied": 11,
+      "seats_unoccupied": 13,
+      "standing_people": 0,
+      "available_standing_spots": 60,
+      "occupancy_pct": 13,
+      "status": "SEATS_AVAILABLE",
+      "can_sit": true,
+      "cascade_stats": {
+        "edge_high_conf_sitting": 3,
+        "edge_high_conf_standing": 0,
+        "edge_resolved_people": 3,
+        "escalated_detections": 8,
+        "escalated_crops_count": 4,
+        "gemini_resolved_sitting": 8,
+        "gemini_resolved_standing": 0,
+        "gemini_used": true,
+        "faces_blurred": true,
+        "edge_ms": 452.5,
+        "gemini_ms": 11806.7
+      },
+      "crop_resolutions": [
+        {
+          "crop_id": 1,
+          "is_valid_person": true,
+          "sitting_count": 1,
+          "standing_count": 0,
+          "reason": "One person is sitting on the bench, although the image is highly pixelated."
+        },
+        {
+          "crop_id": 2,
+          "is_valid_person": true,
+          "sitting_count": 2,
+          "standing_count": 0,
+          "reason": "Two commuters are sitting on the metro bench within the target area."
+        },
+        {
+          "crop_id": 3,
+          "is_valid_person": true,
+          "sitting_count": 2,
+          "standing_count": 0,
+          "reason": "Two individuals are seated on the bench inside the yellow box."
+        },
+        {
+          "crop_id": 4,
+          "is_valid_person": true,
+          "sitting_count": 3,
+          "standing_count": 0,
+          "reason": "Three people are sitting together on the bench in this section."
+        }
+      ],
+      "recommendation_en": "Coach 3 has many vacant seats available for a comfortable journey.",
+      "recommendation_mr": "डबा क्रमांक ३ मध्ये अनेक जागा रिकाम्या आहेत, त्यामुळे सुखकर प्रवासासाठी येथे चढावे."
+    }
+  ]
+}
