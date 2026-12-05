@@ -1,0 +1,137 @@
+{
+  "pipeline": "live-looping-video-yolo11-pose-gemini-cascade",
+  "updated_at": "2026-12-05T15:47:09+05:30",
+  "cycle": 19,
+  "sample_interval_sec": 2.5,
+  "video_time_sec": 5.0,
+  "pose_model": "yolo11n-pose.pt",
+  "gemini_model": "gemini-3-flash-preview",
+  "best_coach_to_board": "Coach 1",
+  "coaches": [
+    {
+      "coach_id": "Coach 1",
+      "source_video": "video1_img1_img2.mp4",
+      "video_time_sec": 5.0,
+      "annotated_image": "output_live\\coach_1_latest.jpg",
+      "uncertain_crops_grid": null,
+      "seat_capacity": 24,
+      "standing_capacity": 60,
+      "total_people": 1,
+      "seats_occupied": 1,
+      "seats_unoccupied": 23,
+      "standing_people": 0,
+      "available_standing_spots": 60,
+      "occupancy_pct": 1,
+      "status": "SEATS_AVAILABLE",
+      "can_sit": true,
+      "cascade_stats": {
+        "edge_high_conf_sitting": 1,
+        "edge_high_conf_standing": 0,
+        "edge_resolved_people": 1,
+        "escalated_detections": 0,
+        "escalated_crops_count": 0,
+        "gemini_resolved_sitting": 0,
+        "gemini_resolved_standing": 0,
+        "gemini_used": true,
+        "faces_blurred": true,
+        "edge_ms": 179.2,
+        "gemini_ms": 2965.7,
+        "cache_hit": true
+      },
+      "crop_resolutions": [],
+      "recommendation_en": "Coach 1 is nearly empty with 23 seats available, making it an excellent choice for boarding.",
+      "recommendation_mr": "डबा क्रमांक १ जवळजवळ रिकामा आहे आणि २३ जागा उपलब्ध आहेत, त्यामुळे प्रवासासाठी हा एक उत्तम पर्याय आहे."
+    },
+    {
+      "coach_id": "Coach 2",
+      "source_video": "video2_img2_img3.mp4",
+      "video_time_sec": 5.0,
+      "annotated_image": "output_live\\coach_2_latest.jpg",
+      "uncertain_crops_grid": "output_live\\coach_2_uncertain_grid.jpg",
+      "seat_capacity": 24,
+      "standing_capacity": 60,
+      "total_people": 12,
+      "seats_occupied": 12,
+      "seats_unoccupied": 12,
+      "standing_people": 0,
+      "available_standing_spots": 60,
+      "occupancy_pct": 14,
+      "status": "SEATS_AVAILABLE",
+      "can_sit": true,
+      "cascade_stats": {
+        "edge_high_conf_sitting": 0,
+        "edge_high_conf_standing": 0,
+        "edge_resolved_people": 0,
+        "escalated_detections": 9,
+        "escalated_crops_count": 2,
+        "gemini_resolved_sitting": 12,
+        "gemini_resolved_standing": 0,
+        "gemini_used": true,
+        "faces_blurred": true,
+        "edge_ms": 178.9,
+        "gemini_ms": 10901.6,
+        "cache_hit": true
+      },
+      "crop_resolutions": [
+        {
+          "crop_id": 1,
+          "is_valid_person": true,
+          "sitting_count": 7,
+          "standing_count": 0,
+          "reason": "Seven people are clearly seated on the bench within the yellow target box."
+        },
+        {
+          "crop_id": 2,
+          "is_valid_person": true,
+          "sitting_count": 5,
+          "standing_count": 0,
+          "reason": "Five people are sitting on the metro bench inside the yellow box area."
+        }
+      ],
+      "recommendation_en": "The coach has several vacant seats and ample standing room, making it a good choice for boarding.",
+      "recommendation_mr": "डब्यात काही जागा रिकाम्या आहेत आणि उभे राहण्यासाठी पुरेशी जागा आहे, त्यामुळे चढण्यासाठी हा एक चांगला पर्याय आहे."
+    },
+    {
+      "coach_id": "Coach 3",
+      "source_video": "video3_img3_img1.mp4",
+      "video_time_sec": 5.0,
+      "annotated_image": "output_live\\coach_3_latest.jpg",
+      "uncertain_crops_grid": "output_live\\coach_3_uncertain_grid.jpg",
+      "seat_capacity": 24,
+      "standing_capacity": 60,
+      "total_people": 13,
+      "seats_occupied": 5,
+      "seats_unoccupied": 19,
+      "standing_people": 8,
+      "available_standing_spots": 52,
+      "occupancy_pct": 15,
+      "status": "SEATS_AVAILABLE",
+      "can_sit": true,
+      "cascade_stats": {
+        "edge_high_conf_sitting": 0,
+        "edge_high_conf_standing": 0,
+        "edge_resolved_people": 0,
+        "escalated_detections": 12,
+        "escalated_crops_count": 1,
+        "gemini_resolved_sitting": 5,
+        "gemini_resolved_standing": 8,
+        "gemini_used": true,
+        "faces_blurred": true,
+        "edge_ms": 193.3,
+        "gemini_ms": 20044.9,
+        "cache_hit": true
+      },
+      "crop_resolutions": [
+        {
+          "crop_id": 1,
+          "is_valid_person": true,
+          "sitting_count": 5,
+          "standing_count": 8,
+          "reason": "The crop shows a mix of passengers sitting on the right-side bench and several others standing in the aisle."
+        }
+      ],
+      "recommendation_en": "The coach has available seats and standing room; boarding is recommended.",
+      "recommendation_mr": "डब्यात बसण्यासाठी जागा आणि उभे राहण्यासाठी पुरेशी जागा उपलब्ध आहे, कृपया बोर्डिंग करा।"
+    }
+  ]
+}
